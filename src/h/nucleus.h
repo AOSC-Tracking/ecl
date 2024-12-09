@@ -17,6 +17,7 @@ struct ecl_core_struct {
   cl_index last_var_index;
   cl_object reused_indices;
 #endif
+  struct ecl_allocator_ops *allocator;
   size_t max_heap_size;
   cl_object bytes_consed;
   cl_object gc_counter;
@@ -72,5 +73,11 @@ cl_object ecl_raise(ecl_ex_type t, bool ret,
 #define ecl_cerror3(extype,a1,a2) ecl_raise(extype, 1, a1, a2, ECL_NIL, NULL)
 #define ecl_cerror4(extype,a1,a2,a3) ecl_raise(extype, 1, a1, a2, a3, NULL)
 #define ecl_cerror5(extype,a1,a2,a3,p4) ecl_raise(extype, 1, a1, a2, a3, p4)
+
+/* memory.c */
+void *ecl_alloc_memory(cl_index n);
+cl_object ecl_alloc_object(cl_type t);
+void ecl_free_memory(void *ptr);
+void ecl_free_object(cl_object o);
 
 #endif  /* ECL_NUCLEUS_H */
