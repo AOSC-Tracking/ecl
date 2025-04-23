@@ -164,6 +164,13 @@ push(cl_object v, cl_object *l) {
   return *l;
 }
 
+static void
+c_env_sync_width(cl_compiler_ptr c_env)
+{
+  if(c_env->env_size > c_env->env_width)
+    c_env->env_width = c_env->env_size;
+}
+
 /* ------------------------------ ASSEMBLER ------------------------------ */
 
 static cl_object
@@ -190,6 +197,8 @@ asm_end(cl_env_ptr env, cl_index beginning, cl_object definition) {
   bytecodes->bytecodes.code = ecl_alloc_atomic(code_size * sizeof(cl_opcode));
   bytecodes->bytecodes.data = c_env->constants;
   bytecodes->bytecodes.flex = ECL_NIL;
+  c_env_sync_width(c_env);
+  bytecodes->bytecodes.nlcl = ecl_make_fixnum(c_env->env_width);
   for (i = 0, code = (cl_opcode *)bytecodes->bytecodes.code; i < code_size; i++) {
     code[i] = (cl_opcode)(cl_fixnum)(env->stack[beginning+i]);
   }
@@ -618,6 +627,7 @@ c_new_env(cl_env_ptr the_env, cl_compiler_env_ptr new, cl_object env,
     new->mode = FLAG_EXECUTE;
     new->function_boundary_crossed = 0;
   }
+  new->env_width = 0;
   new->env_size = 0;
 }
 
@@ -643,6 +653,7 @@ static void
 close_around_macros(cl_env_ptr env, cl_object mfun)
 {
   cl_object lex = mfun->bclosure.lex, record;
+  if(Null(lex)) return;
   cl_object *lex_vec = lex->vector.self.t;
   for (cl_index i = 0; i < lex->vector.dim; i++) {
     cl_object reg = lex_vec[i]; /* INV see interpreter.d for lexenv structure */
@@ -751,7 +762,7 @@ c_any_ref(cl_env_ptr env, cl_object entry)
         output.index = c_register_captured(env, record);
       } else {
         output.place = ECL_CMPREF_LOCAL;
-        output.index = n;
+        output.index = -n-1;
       }
       output.entry = record;
       return output;
@@ -792,7 +803,7 @@ c_tag_ref(cl_env_ptr env, cl_object the_tag)
           output.index = c_register_captured(env, record);
         } else {
           output.place = ECL_CMPREF_LOCAL;
-          output.index = n;
+          output.index = -n-1;
         }
         output.entry = record;
         output.label = ecl_fixnum(ECL_CONS_CDR(label));
@@ -836,7 +847,7 @@ c_blk_ref(cl_env_ptr env, cl_object the_tag)
           output.index = c_register_captured(env, record);
         } else {
           output.place = ECL_CMPREF_LOCAL;
-          output.index = n;
+          output.index = -n-1;
         }
         output.entry = record;
         return output;
@@ -880,7 +891,7 @@ c_fun_ref(cl_env_ptr env, cl_object the_tag)
           output.index = c_register_captured(env, record);
         } else {
           output.place = ECL_CMPREF_LOCAL;
-          output.index = n;
+          output.index = -n-1;
         }
         output.entry = record;
         return output;
@@ -933,7 +944,7 @@ c_var_ref(cl_env_ptr env, cl_object var, bool allow_sym_mac, bool ensure_def)
         output.index = c_register_captured(env, record);
       } else {
         output.place = ECL_CMPREF_LOCAL;
-        output.index = n;
+        output.index = -n-1;
       }
       output.entry = record;
       output.label = ECL_CMPVAR_LEXICAL;
@@ -1088,6 +1099,8 @@ c_undo_bindings(cl_env_ptr the_env, cl_object old_vars, int only_specials)
       }
     }
   c_env->variables = env;
+  c_env_sync_width(c_env);
+  c_env->env_size -= num_lexical;
   if (num_lexical) asm_op2(the_env, OP_UNBIND, num_lexical);
   if (num_special) asm_op2(the_env, OP_UNBINDS, num_special);
 }
@@ -2748,6 +2761,7 @@ eval_nontrivial_form(cl_env_ptr env, cl_object form) {
                                       ECL_NIL);
   new_c_env.parent_env = NULL;
   new_c_env.env_depth = 0;
+  new_c_env.env_width = 0;
   new_c_env.env_size = 0;
   env->c_env = &new_c_env;
   handle = asm_begin(env);
@@ -3608,6 +3622,10 @@ ecl_make_lambda(cl_env_ptr env, cl_object name, cl_object lambda) {
   output = asm_end(env, handle, lambda);
   output->bytecodes.name = name;
   output->bytecodes.flex = ECL_NIL;
+  /* Technically we could deal with a smaller vector because variables are
+     unbound, so there is a maximal number of locals bound simultaneously. */
+  c_env_sync_width(new_c_env);
+  output->bytecodes.nlcl = ecl_make_fixnum(new_c_env->env_width);
 
   old_c_env->load_time_forms = new_c_env->load_time_forms;
 
@@ -3634,7 +3652,7 @@ ecl_make_lambda(cl_env_ptr env, cl_object name, cl_object lambda) {
       ref = c_any_ref(env, entry);
       switch(ref.place) {
       case ECL_CMPREF_LOCAL:
-        flex->vector.self.t[i] = ecl_make_fixnum(-ref.index-1);
+        flex->vector.self.t[i] = ecl_make_fixnum(ref.index);
         break;
       case ECL_CMPREF_CLOSE:
         flex->vector.self.t[i] = ecl_make_fixnum(ref.index);

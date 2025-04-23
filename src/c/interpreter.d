@@ -121,51 +121,73 @@ VEclose_around_arg_type()
  *      sym_macro = ( si::symbol-macro macro_function[bytecodes] . macro_name )
  */
 
-#define bind_var(env, var, val)   CONS(CONS(var, val), (env))
-#define bind_function(env, fun)   CONS(fun, (env))
-#define bind_frame(env, id, name) CONS(CONS(id, name), (env))
+/* -- Lexical and local env operators ------------------------------------------ */
+
+#define bind_var(env, var, val)   push_lex(env, CONS(var, val))
+#define bind_function(env, fun)   push_lex(env, fun)
+#define bind_frame(env, id, name) push_lex(env, CONS(id, name))
 
 static cl_object
-ecl_lcl_env_get_record(cl_object env, int s)
+make_lex(cl_index n)
 {
-  do {
-    if (s-- == 0) return ECL_CONS_CAR(env);
-    env = ECL_CONS_CDR(env);
-  } while(1);
+  if(!n) return ECL_NIL;
+  return ecl_make_vector(n);
+}
+
+static void
+push_lex(cl_object stack, cl_object new)
+{
+  if(Null(stack)) ecl_miscompilation_error();
+  cl_index fillp = stack->vector.fillp;
+  cl_index dim = stack->vector.dim;
+  if (fillp == dim) {
+    ecl_miscompilation_error();
+    /* cl_index new_dim = dim + dim/2 + 1; */
+    /* cl_object new_stack = make_lex(new_dim); */
+    /* ecl_copy_subarray(new_stack, 0, stack, 0, fillp); */
+    /* stack->vector = new_stack->vector; */
+  }
+  stack->vector.self.t[fillp++] = new;
+  stack->vector.fillp = fillp;
+}
+
+static void
+drop_lex(cl_object stack, cl_fixnum n)
+{
+  if(Null(stack)) ecl_miscompilation_error();
+  cl_index fillp = stack->vector.fillp;
+  while (n--) stack->vector.self.t[--fillp] = ECL_NIL;
+  stack->vector.fillp = fillp;
+}
+
+static cl_object
+tangle_lex(cl_object stack)
+{
+  if(Null(stack)) return ECL_NIL;
+  return ecl_make_fixnum(stack->vector.fillp);
+}
+
+static void
+unwind_lex(cl_object stack, cl_object where)
+{
+  if(Null(stack)) return;
+  cl_fixnum nth = ecl_fixnum(where);
+  drop_lex(stack, stack->vector.fillp - nth);
 }
 
 static cl_object
 ecl_lex_env_get_record(cl_object env, int s)
 {
-  return env->vector.self.t[s];
+  if(Null(env)) ecl_miscompilation_error();
+  cl_index idx = (s<0) ? (env->vector.fillp+s) : s;
+  return env->vector.self.t[idx];
 }
-
-#define ecl_lcl_env_get_fun(env,x) ecl_lcl_env_get_record(env,x)
-#define ecl_lcl_env_get_blk(env,x) ecl_lcl_env_get_record(env,x)
-#define ecl_lcl_env_get_tag(env,x) ecl_lcl_env_get_record(env,x)
-#define ecl_lcl_env_get_var(env,x) ECL_CONS_CDR(ecl_lcl_env_get_record(env,x))
-#define ecl_lcl_env_set_var(env,x,v) ECL_RPLACD(ecl_lcl_env_get_record(env,x),(v))
 
 #define ecl_lex_env_get_fun(env,x) ecl_lex_env_get_record(env,x)
 #define ecl_lex_env_get_blk(env,x) ecl_lex_env_get_record(env,x)
 #define ecl_lex_env_get_tag(env,x) ecl_lex_env_get_record(env,x)
 #define ecl_lex_env_get_var(env,x) ECL_CONS_CDR(ecl_lex_env_get_record(env,x))
 #define ecl_lex_env_set_var(env,x,v) ECL_RPLACD(ecl_lex_env_get_record(env,x),(v))
-
-/* -- Lexical and local env operators ------------------------------------------ */
-
-static cl_object
-make_lex(cl_index n)
-{
-  return si_make_vector(ECL_T, ecl_make_fixnum(n), ECL_NIL,
-                        ecl_make_fixnum(0), ECL_NIL, ECL_NIL);
-}
-
-static void
-push_lex(cl_object stack, cl_object new)
-{
-  cl_vector_push(new, stack);
-}
 
 /* -------------------- AIDS TO THE INTERPRETER -------------------- */
 
@@ -259,7 +281,7 @@ close_around_self_fixup(cl_object fun, cl_object lcl_env, cl_object lex_env) {
       }
       ndx = ecl_fixnum(template->vector.self.t[idx]);
       ndx < 0
-        ? push_lex(new_lex, ecl_lcl_env_get_record(lcl_env, -ndx-1))
+        ? push_lex(new_lex, ecl_lex_env_get_record(lcl_env, ndx))
         : push_lex(new_lex, ecl_lex_env_get_record(lex_env, ndx));
     }
     /* Fixup the closure */
@@ -290,7 +312,7 @@ ecl_close_around(cl_object fun, cl_object lcl_env, cl_object lex_env) {
     }
     ndx = ecl_fixnum(template->vector.self.t[idx]);
     ndx < 0
-      ? push_lex(new_lex, ecl_lcl_env_get_record(lcl_env, -ndx-1))
+      ? push_lex(new_lex, ecl_lex_env_get_record(lcl_env, ndx))
       : push_lex(new_lex, ecl_lex_env_get_record(lex_env, ndx));
   }
   /* Make a closure */
@@ -335,9 +357,10 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     const cl_env_ptr the_env = frame->frame.env;
   volatile cl_index frame_index = 0;
   cl_opcode *vector = (cl_opcode*)bytecodes->bytecodes.code;
+  cl_index nlcl = ecl_fixnum(bytecodes->bytecodes.nlcl);
   cl_object *data = bytecodes->bytecodes.data->vector.self.t;
   cl_object lex_env = closure;
-  cl_object reg0 = ECL_NIL, reg1 = ECL_NIL, lcl_env = NULL;
+  cl_object reg0 = ECL_NIL, reg1 = ECL_NIL, lcl_env = make_lex(nlcl);
   cl_index narg;
   struct ecl_stack_frame frame_aux;
   volatile struct ecl_ihs_frame ihs;
@@ -371,7 +394,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_VAR); {
       cl_fixnum ndx;
       GET_OPARG(ndx, vector);
-      reg0 = ecl_lcl_env_get_var(lcl_env, ndx);
+      reg0 = ecl_lex_env_get_var(lcl_env, ndx);
       THREAD_NEXT;
     }
     CASE(OP_VARC); {
@@ -466,7 +489,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_PUSHV); {
       int ndx;
       GET_OPARG(ndx, vector);
-      ECL_STACK_PUSH(the_env, ecl_lcl_env_get_var(lcl_env, ndx));
+      ECL_STACK_PUSH(the_env, ecl_lex_env_get_var(lcl_env, ndx));
       THREAD_NEXT;
     }
     CASE(OP_PUSHVC); {
@@ -691,16 +714,20 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     */
     CASE(OP_FLET); {
       int idx, nfun;
-      cl_object fun_env=ECL_NIL, fun;
+      cl_object fun_env, fun;
       GET_OPARG(nfun, vector);
+      fun_env = make_lex(nfun);
       /* Create closures. */
       for(idx = 0; idx<nfun; idx++) {
         GET_DATA(fun, vector, data);
         fun = ecl_close_around(fun, lcl_env, lex_env);
-        fun_env = bind_function(fun_env, fun);
+        bind_function(fun_env, fun);
       }
       /* Update the environment with new functions. */
-      lcl_env = ecl_append(fun_env, lcl_env);
+      for(idx = 0; idx<nfun; idx++) {
+        fun = ecl_lex_env_get_fun(fun_env, idx);
+        bind_function(lcl_env, fun);
+      }
       THREAD_NEXT;
     }
     /* OP_LABELS    nfun{arg}
@@ -714,25 +741,19 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
        the functions "fun1" ... "funn".
     */
     CASE(OP_LABELS); {
-      cl_index nfun;
+      cl_index idx, nfun;
+      cl_object fun;
       GET_OPARG(nfun, vector);
       /* Build up a new environment with all functions */
-      {
-        cl_index i = nfun;
-        do {
-          cl_object f;
-          GET_DATA(f, vector, data);
-          f = close_around_self(f);
-          lcl_env = bind_function(lcl_env, f);
-        } while (--i);
+      for(idx = 0; idx<nfun; idx++) {
+        GET_DATA(fun, vector, data);
+        fun = close_around_self(fun);
+        bind_function(lcl_env, fun);
       }
       /* Update the closures so that all functions can call each other */
-      {
-        cl_object l = lcl_env;
-        do {
-          close_around_self_fixup(ECL_CONS_CAR(l), lcl_env, lex_env);
-          l = ECL_CONS_CDR(l);
-        } while (--nfun);
+      for(idx = 0; idx<nfun; idx++) {
+        fun = ecl_lex_env_get_fun(lcl_env, -idx-1);
+        close_around_self_fixup(fun, lcl_env, lex_env);
       }
       THREAD_NEXT;
     }
@@ -744,7 +765,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_LFUNCTION); {
       int ndx;
       GET_OPARG(ndx, vector);
-      reg0 = ecl_lcl_env_get_fun(lcl_env, ndx);
+      reg0 = ecl_lex_env_get_fun(lcl_env, ndx);
       THREAD_NEXT;
     }
     CASE(OP_CFUNCTION); {
@@ -791,7 +812,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       cl_object record;
       GET_OPARG(ndx, vector);
       GET_OPARG(tag_ndx, vector);
-      record = ecl_lcl_env_get_tag(lcl_env, ndx);
+      record = ecl_lex_env_get_tag(lcl_env, ndx);
       /* record = (id . ???) */
       cl_go(ECL_CONS_CAR(record), ecl_make_fixnum(tag_ndx));
       THREAD_NEXT;
@@ -817,7 +838,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       cl_object record;
       GET_OPARG(ndx, vector);
       /* record = (id . name) */
-      record = ecl_lcl_env_get_blk(lcl_env, ndx);
+      record = ecl_lex_env_get_blk(lcl_env, ndx);
       the_env->values[0] = reg0;
       cl_return_from(ECL_CONS_CAR(record), ECL_CONS_CDR(record));
       THREAD_NEXT;
@@ -902,8 +923,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_UNBIND); {
       cl_oparg n;
       GET_OPARG(n, vector);
-      while (n--)
-        lcl_env = ECL_CONS_CDR(lcl_env);
+      drop_lex(lcl_env, n);
       THREAD_NEXT;
     }
     /* OP_UNBINDS   n{arg}
@@ -928,13 +948,13 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_BIND); {
       cl_object var_name;
       GET_DATA(var_name, vector, data);
-      lcl_env = bind_var(lcl_env, var_name, reg0);
+      bind_var(lcl_env, var_name, reg0);
       THREAD_NEXT;
     }
     CASE(OP_PBIND); {
       cl_object var_name;
       GET_DATA(var_name, vector, data);
-      lcl_env = bind_var(lcl_env, var_name, ECL_STACK_POP_UNSAFE(the_env));
+      bind_var(lcl_env, var_name, ECL_STACK_POP_UNSAFE(the_env));
       THREAD_NEXT;
     }
     CASE(OP_VBIND); {
@@ -942,8 +962,8 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       cl_object var_name;
       GET_OPARG(n, vector);
       GET_DATA(var_name, vector, data);
-      lcl_env = bind_var(lcl_env, var_name,
-                         (n < the_env->nvalues) ? the_env->values[n] : ECL_NIL);
+      bind_var(lcl_env, var_name,
+               (n < the_env->nvalues) ? the_env->values[n] : ECL_NIL);
       THREAD_NEXT;
     }
     CASE(OP_BINDS); {
@@ -986,7 +1006,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_SETQ); {
       int ndx;
       GET_OPARG(ndx, vector);
-      ecl_lcl_env_set_var(lcl_env, ndx, reg0);
+      ecl_lex_env_set_var(lcl_env, ndx, reg0);
       THREAD_NEXT;
     }
     CASE(OP_SETQC); {
@@ -1007,7 +1027,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_PSETQ); {
       int ndx;
       GET_OPARG(ndx, vector);
-      ecl_lcl_env_set_var(lcl_env, ndx, ECL_STACK_POP_UNSAFE(the_env));
+      ecl_lex_env_set_var(lcl_env, ndx, ECL_STACK_POP_UNSAFE(the_env));
       THREAD_NEXT;
     }
     CASE(OP_PSETQC); {
@@ -1032,7 +1052,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       value = (index >= the_env->nvalues)
         ? ECL_NIL
         : the_env->values[index];
-      ecl_lcl_env_set_var(lcl_env, ndx, value);
+      ecl_lex_env_set_var(lcl_env, ndx, value);
       THREAD_NEXT;
     }
     CASE(OP_VSETQC); {
@@ -1070,24 +1090,24 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_BLOCK); {
       GET_DATA(reg0, vector, data);
       reg1 = ecl_make_fixnum(the_env->frame_id++);
-      lcl_env = bind_frame(lcl_env, reg1, reg0);
+      bind_frame(lcl_env, reg1, reg0);
       THREAD_NEXT;
     }
     CASE(OP_DO); {
       reg0 = ECL_NIL;
       reg1 = ecl_make_fixnum(the_env->frame_id++);
-      lcl_env = bind_frame(lcl_env, reg1, reg0);
+      bind_frame(lcl_env, reg1, reg0);
       THREAD_NEXT;
     }
     CASE(OP_CATCH); {
       reg1 = reg0;
-      lcl_env = bind_frame(lcl_env, reg1, reg0);
+      bind_frame(lcl_env, reg1, reg0);
       THREAD_NEXT;
     }
     CASE(OP_FRAME); {
       cl_opcode *exit;
       GET_LABEL(exit, vector);
-      ECL_STACK_PUSH(the_env, lcl_env);
+      ECL_STACK_PUSH(the_env, tangle_lex(lcl_env));
       ECL_STACK_PUSH(the_env, (cl_object)exit);
       ecl_frs_push(the_env,reg1);
       if (__ecl_frs_push_result == 0) {
@@ -1095,7 +1115,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       } else {
         reg0 = the_env->values[0];
         vector = (cl_opcode *)ECL_STACK_REF(the_env,-1); /* FIXME! */
-        lcl_env = ECL_STACK_REF(the_env,-2);
+        unwind_lex(lcl_env, ECL_STACK_REF(the_env,-2));
         goto DO_EXIT_FRAME;
       }
     }
@@ -1115,7 +1135,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_TAGBODY); {
       int n;
       GET_OPARG(n, vector);
-      ECL_STACK_PUSH(the_env, lcl_env);
+      ECL_STACK_PUSH(the_env, tangle_lex(lcl_env));
       ECL_STACK_PUSH(the_env, (cl_object)vector); /* FIXME! */
       vector += n * OPARG_SIZE;
       ecl_frs_push(the_env,reg1);
@@ -1124,7 +1144,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
            ranges from 0 to ntags-1, depending on the tag. These numbers are
            indices into the jump table and are computed at compile time. */
         cl_opcode *table = (cl_opcode *)ECL_STACK_REF(the_env,-1);
-        lcl_env = ECL_STACK_REF(the_env,-2);
+        unwind_lex(lcl_env, ECL_STACK_REF(the_env,-2));
         table = table + ecl_fixnum(the_env->values[0]) * OPARG_SIZE;
         vector = table + *(cl_oparg *)table;
       }
@@ -1137,7 +1157,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     DO_EXIT_FRAME:
       ecl_frs_pop(the_env);
       ECL_STACK_POP_N_UNSAFE(the_env, 2);
-      lcl_env = ECL_CONS_CDR(lcl_env);
+      drop_lex(lcl_env, 1);
       THREAD_NEXT;
     }
     CASE(OP_NIL); {
@@ -1241,13 +1261,13 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
     CASE(OP_PROTECT); {
       cl_opcode *exit;
       GET_LABEL(exit, vector);
-      ECL_STACK_PUSH(the_env, lcl_env);
+      ECL_STACK_PUSH(the_env, tangle_lex(lcl_env));
       ECL_STACK_PUSH(the_env, (cl_object)exit);
       ecl_frs_push(the_env,ECL_PROTECT_TAG);
       if (__ecl_frs_push_result != 0) {
         ecl_frs_pop(the_env);
         vector = (cl_opcode *)ECL_STACK_POP_UNSAFE(the_env);
-        lcl_env = ECL_STACK_POP_UNSAFE(the_env);
+        unwind_lex(lcl_env, ECL_STACK_POP_UNSAFE(the_env));
         reg0 = the_env->values[0];
         ECL_STACK_PUSH(the_env, ecl_make_fixnum(the_env->nlj_fr - the_env->frs_top));
         goto PUSH_VALUES;
@@ -1258,7 +1278,7 @@ ecl_interpret(cl_object frame, cl_object closure, cl_object bytecodes)
       ecl_bds_unwind(the_env, the_env->frs_top->frs_bds_top_index);
       ecl_frs_pop(the_env);
       (void)ECL_STACK_POP_UNSAFE(the_env);
-      lcl_env = ECL_STACK_POP_UNSAFE(the_env);
+      unwind_lex(lcl_env, ECL_STACK_POP_UNSAFE(the_env));
       ECL_STACK_PUSH(the_env, ecl_make_fixnum(1));
       goto PUSH_VALUES;
     }
