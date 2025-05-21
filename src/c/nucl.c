@@ -80,16 +80,19 @@ void smoke_bytecodes (void)
   ecl_stack_frame_close(f);
 }
 
-cl_object ecl_make_stub_stream(void);
-cl_object ecl_make_nucl_stream(void);
+cl_object ecl_make_nucl_stream(FILE *f);
 
 void
 smoke_stream (void)
 {
-  cl_object strm = ecl_make_nucl_stream();
-  printf(">>> smoke_stream: stream is %p\n", strm);
-  si_read_char(strm, ECL_NIL, ECL_NIL);
-  si_write_char(ECL_CODE_CHAR('c'), strm);
+  cl_object ostrm = ecl_make_nucl_stream(stdout);
+  char *string = "Hello World!\n", c;
+  int i;
+  printf(">>> smoke_stream: stream is %p\n", ostrm);
+  for (i = 0; i<13; i++) {
+    c = string[i];
+    si_write_char(ECL_CODE_CHAR(c), ostrm);
+  }
 }
 
 int main() {
