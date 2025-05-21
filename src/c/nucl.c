@@ -80,6 +80,18 @@ void smoke_bytecodes (void)
   ecl_stack_frame_close(f);
 }
 
+cl_object ecl_make_stub_stream(void);
+cl_object ecl_make_nucl_stream(void);
+
+void
+smoke_stream (void)
+{
+  cl_object strm = ecl_make_nucl_stream();
+  printf(">>> smoke_stream: stream is %p\n", strm);
+  si_read_char(strm, ECL_NIL, ECL_NIL);
+  si_write_char(ECL_CODE_CHAR('c'), strm);
+}
+
 int main() {
   cl_env_ptr the_env = ecl_core.first_env;
   ecl_boot();
@@ -102,9 +114,18 @@ int main() {
   nucl_flamethrower(0);
   printf("-----------------------------------------------\n\n");
 
+  /* Just install the handler. */
+  cl_object handlers = ecl_cons_stack(_nucl_extinguisher, ECL_NIL);
+  ECL_SETQ(the_env, ECL_SIGNAL_HANDLERS, handlers);
+
   printf("\n[:bytecodes t] --------------------------------\n");
   smoke_bytecodes();
   printf("-----------------------------------------------\n\n");
+
+  printf("\n[:stream t] --------------------------------\n");
+  smoke_stream();
+  printf("-----------------------------------------------\n\n");
+
 
   printf("Good bye ECL! %p\n", the_env);
 

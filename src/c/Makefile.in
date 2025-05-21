@@ -55,7 +55,8 @@ NUCL_CFLG = -DECL_NUCL -DECL_BUILD -DGC_NO_THREAD_REDIRECTS \
         -I$(builddir) -I$(srcdir) -g3 -rdynamic
 
 NUCL_SRCS = boot.c escape.c module.c stacks.c eql.c \
-        memory.c atomic.c process.c apply.c interpreter.c stream.c
+        memory.c atomic.c process.c apply.c interpreter.c stream.c \
+        streams/strm_nucl.c
 
 BOOT_OBJS = boot.o escape.o module.o stacks.o eql.o
 
