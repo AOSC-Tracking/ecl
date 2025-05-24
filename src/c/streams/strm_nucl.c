@@ -169,6 +169,11 @@ static ecl_character
 nucl_read_char(cl_object strm)
 {
   unsigned char c;
+  if (!Null(strm->stream.byte_stack)) {
+    cl_object value = strm->stream.byte_stack;
+    strm->stream.byte_stack = ECL_NIL;
+    return ECL_CHAR_CODE(value);
+  }
   if (nucl_r8(strm, &c, 1) < 1) {
     return EOF;
   }
@@ -183,6 +188,12 @@ nucl_read_byte(cl_object strm)
     return ECL_NIL;
   }
   return ecl_make_fixnum(c);
+}
+
+static void
+nucl_unread_char(cl_object strm, int ch)
+{
+  strm->stream.byte_stack = ECL_CODE_CHAR(ch);
 }
 
 /* FIXME write_char and write_char have different order of args(!) */
@@ -212,7 +223,7 @@ struct ecl_file_ops nucl_io_ops = {
   /* String I/O */
   .read_char     = nucl_read_char,
   .write_char    = nucl_write_char,
-  .unread_char   = not_implemented_unread_raw,
+  .unread_char   = nucl_unread_char,
   .peek_char     = not_implemented_reader_raw,
   /* Used to implement r/w sequence */
   .read_vector   = not_implemented_vector,
@@ -251,6 +262,7 @@ ecl_make_nucl_stream(FILE *f)
   strm->stream.column = 0;
   strm->stream.last_op = 0;
   strm->stream.ops = ecl_duplicate_dispatch_table(&nucl_io_ops);
+  strm->stream.byte_stack = ECL_NIL;
   IO_STREAM_FILENAME(strm) = ECL_NIL;
   IO_STREAM_FILE(strm) = f;
 #if 0                              /* currently we don't do formatting */
