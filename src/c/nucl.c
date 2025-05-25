@@ -125,36 +125,85 @@ nucl_write_cstr(cl_object strm, const char *s)
     si_write_char(strm, ECL_CODE_CHAR(*s++));
 }
 
+void
+nucl_write_lstr(cl_object strm, cl_object s)
+{
+  int aux;
+  for(aux=0; aux<s->string.fillp; aux++)
+    (s->d.t == t_string)
+      ? si_write_char(strm, ECL_CODE_CHAR(s->string.self[aux]))
+      : si_write_char(strm, ECL_CODE_CHAR(s->base_string.self[aux]));
+}
+
+cl_object
+nucl_read_until(cl_object strm, cl_fixnum delim)
+{
+  cl_object stack = ecl_make_stack(0), c=ECL_NIL;
+  while (!Null(c = si_read_char(strm, ECL_NIL))) {
+    ecl_stack_push(stack, c);
+    if(ECL_CHAR_CODE(c) == delim) break;
+  }
+  return stack;
+}
+
 cl_object
 nucl_read_line(cl_object strm)
 {
-  cl_object stack = ecl_make_stack(0), c=ECL_NIL;
-  cl_index idx, size;
-  while (!Null(c = si_read_char(strm, ECL_NIL))) {
-    ecl_stack_push(stack, c);
-    if(ECL_CHAR_CODE(c) == '\n') break;
-  }
+  cl_object stack = nucl_read_until(strm, '\n');
   return nucl_stack_to_base_string(stack);
 }
 
 /* Ad-hoc printer */
 cl_object
-nucl_display(cl_object strm, cl_object self)
+nucl_write_object(cl_object strm, cl_object self)
 {
   cl_type t = ecl_t_of(self);
+  cl_object reg = ECL_NIL;
+  int aux = 0;
   switch (t) {
   case t_character:
+    nucl_write_cstr(strm, "#\\");
     si_write_char(strm, self);
     break;
+  case t_fixnum:
+    (ecl_fixnum(self) < 0)
+      ? nucl_write_cstr(strm, "#<negative fixnum>")
+      : nucl_write_cstr(strm, "#<positive fixnum>");
+    break;
   case t_base_string:
-    nucl_write_cstr(strm, self->base_string.self);
+  case t_string:
+    nucl_write_cstr(strm, "\"");
+    nucl_write_lstr(strm, self);
+    nucl_write_cstr(strm, "\"");
+    break;
+  case t_symbol:                /* ignores packages, introduce t_token? */
+    reg = self->symbol.name;
+    for(aux=0; aux<reg->string.fillp; aux++)
+      nucl_write_lstr(strm, reg);
     break;
   case t_vector:
     nucl_write_cstr(strm, "[");
     loop_across_stack_fifo(elt, self) {
-      nucl_display(strm, elt);
+      nucl_write_object(strm, elt);
+      if(++aux < self->vector.fillp)
+        nucl_write_cstr(strm, " ");
     } end_loop_across_stack();
     nucl_write_cstr(strm, "]");
+    break;
+  case t_list:
+    nucl_write_cstr(strm, "(");
+    loop_for_on_unsafe(self) {
+      reg = ECL_CONS_CAR(self);
+      nucl_write_object(strm, reg);
+      reg = ECL_CONS_CDR(self);
+      if (ECL_CONSP(reg)) {
+        nucl_write_cstr(strm, " ");
+      } else if (!Null(reg)) {
+        nucl_write_cstr(strm, " . ");
+        nucl_write_object(strm, reg);
+      }
+    } end_loop_for_on_unsafe(self);
+    nucl_write_cstr(strm, ")");
     break;
   default:
     {
@@ -194,8 +243,11 @@ nucl_readtable_get(cl_object self, cl_fixnum ch)
 static cl_object
 default_reader(int narg, cl_object strm, cl_object ch)
 {
-  /* This reader reads either a token (symbol) or a number (fixnum). */
-  struct ecl_readtable_entry *entry = NULL;
+  /* This reader reads either a token (symbol) or a number (fixnum). Common Lisp
+     concerns itself with read-base, but we are going to ditch it in favor of a
+     simpler interpretation -- digit first means a fixnum, otherwise a symbol.
+     If the first digit is 0, then it must be a hexadecimal number, i.e 0xff. */
+  struct ecl_readtable_entry *entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
   cl_object stack = ecl_make_stack(0);
   ecl_stack_push(stack, ch);
   while (!Null(ch = si_read_char(strm, ECL_NIL))) {
@@ -238,19 +290,29 @@ rparen_reader(int narg, cl_object strm, cl_object c)
 static cl_object
 symbol_reader(int narg, cl_object strm, cl_object c)
 {
-  ecl_internal_error("symbol reader");
+  cl_object stack = default_reader(2, strm, c);
+  cl_object string = nucl_stack_to_base_string(stack);
+  return ecl_cons(ECL_CODE_CHAR('T'), string);
 }
 
 static cl_object
-string_reader(int narg, cl_object strm, cl_object ch)
+string_reader(int narg, cl_object strm, cl_object c)
 {
-  ecl_internal_error("string reader");
+  cl_object stack = nucl_read_until(strm, ECL_CHAR_CODE(c));
+  ecl_stack_popu(stack);
+  return nucl_stack_to_base_string(stack);
 }
 
 static cl_object
 fixnum_reader(int narg, cl_object strm, cl_object c)
 {
-  ecl_internal_error("fixnum reader");
+  return ecl_make_fixnum(42);
+}
+
+static cl_object
+hexnum_reader(int narg, cl_object strm, cl_object c)
+{
+  return ecl_make_fixnum(0x42);
 }
 
 /* ecl_def_function(_default_reader, default_reader, static, const); */
@@ -260,6 +322,26 @@ ecl_def_function(_rparen_reader, rparen_reader, static, const);
 ecl_def_function(_symbol_reader, symbol_reader, static, const);
 ecl_def_function(_string_reader, string_reader, static, const);
 ecl_def_function(_fixnum_reader, fixnum_reader, static, const);
+ecl_def_function(_hexnum_reader, hexnum_reader, static, const);
+
+/* Super extra super sauce -- depending on the character next character we
+   either parse a symbol, a fixnum or a hexnum, where the first character in the
+   case of numbers specifies the sign. */
+static cl_object
+mixnum_reader(int narg, cl_object strm, cl_object c)
+{
+  cl_object reg = si_read_char(strm, ECL_NIL);
+  struct ecl_readtable_entry *entry
+    = nucl_readtable_get(rtable, ECL_CHAR_CODE(reg));
+  if(entry->dispatch == _fixnum_reader || entry->dispatch == _hexnum_reader) {
+    reg = _ecl_funcall3(entry->dispatch, strm, reg);
+    return ecl_eql(c, ECL_CODE_CHAR('-'))
+      ? ecl_make_fixnum(-ecl_fixnum(reg))
+      : reg;
+  }
+  return symbol_reader(2, strm, c);
+}
+ecl_def_function(_mixnum_reader, mixnum_reader, static, const);
 
 void
 init_nucl_reader(void)
@@ -272,8 +354,13 @@ init_nucl_reader(void)
   rtable->readtable.table = rtab;
   for (int i = 0;  i < RTABSIZE;  i++) {
     rtab[i].syntax_type = cat_constituent; /* enum ecl_chattrib */
-    rtab[i].dispatch = ECL_NIL;
+    rtab[i].dispatch = _symbol_reader;
   }
+  for (char *s="123456789"; *s!='\0'; s++)
+    rtab[*s].dispatch = _fixnum_reader;
+  rtab['0'].dispatch = _hexnum_reader;
+  rtab['-'].dispatch = _mixnum_reader;
+  rtab['+'].dispatch = _mixnum_reader;
 #ifdef ECL_UNICODE
   rtable->readtable.hash = ECL_NIL;
 #endif
@@ -297,29 +384,31 @@ nucl_accept(cl_object strm, cl_object delim)
   cl_object stack = ecl_make_stack(0);
   cl_object ch = ECL_NIL;
   cl_object result = ECL_NIL;
-  while (!Null(ch = si_read_char(strm, ECL_NIL))) {
-    if (ecl_eql(delim, ch)) {
-      return stack;
-    }
-    entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
-    switch (entry->syntax_type) {
-    case cat_constituent:
-      result = default_reader(2, strm, ch);
-      break;
-    case cat_terminating:
-      result = _ecl_funcall3(entry->dispatch, strm, ch);
-      break;
-    case cat_whitespace:
-      result = OBJNULL;
-      break;
-    default:
-      ecl_internal_error("Expecting too much, aren't we?");
-    }
-    if (result!=OBJNULL) {
-      ecl_stack_push(stack, result);
-    }
+  ch = si_read_char(strm, delim);
+  if (ecl_eql(delim, ch)) {
+    return stack;
   }
-  return stack;
+  entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
+  switch (entry->syntax_type) {
+  case cat_constituent:
+    /* Here's some nuance -- if the first constituent character has an
+       associated dispatch function, then we use it instead of a default
+       reader. In our case this always happens. */
+    result = Null(entry->dispatch)
+      ? default_reader(2, strm, ch)
+      : _ecl_funcall3(entry->dispatch, strm, ch);
+    break;
+  case cat_terminating:
+    result = _ecl_funcall3(entry->dispatch, strm, ch);
+    break;
+  case cat_whitespace:
+    result = OBJNULL;
+    break;
+  default:
+    ecl_internal_error("Expecting too much, aren't we?");
+  }
+
+  return result;
 }
 
 /* -- Lali-ho I/O ends here ------------------------------------------------- */
@@ -335,7 +424,7 @@ smoke_stream (void)
   printf(">>> smoke_stream: stream is %p\n", ostrm);
   nucl_write_cstr(ostrm, string);
   line = nucl_read_line(istrm);
-  nucl_display(ostrm, line);
+  nucl_write_object(ostrm, line);
   ecl_dealloc(line);
 }
 
@@ -349,7 +438,8 @@ smoke_accept (void)
   printf(">>> smoke_accept: readtable is %p\n", rtable);
   nucl_write_cstr(ostrm, "token> ");
   result = nucl_accept(istrm, ECL_NIL);
-  nucl_display(ostrm, result);
+  nucl_write_object(ostrm, result);
+  printf("\n");
 }
 
 int main() {
@@ -382,9 +472,9 @@ int main() {
   smoke_bytecodes();
   printf("-----------------------------------------------\n\n");
 
-  printf("\n[:stream t] --------------------------------\n");
-  smoke_stream();
-  printf("-----------------------------------------------\n\n");
+  /* printf("\n[:stream t] --------------------------------\n"); */
+  /* smoke_stream(); */
+  /* printf("-----------------------------------------------\n\n"); */
 
   printf("\n[:accept t] --------------------------------\n");
   smoke_accept();
