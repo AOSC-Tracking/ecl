@@ -83,6 +83,26 @@
 #define end_loop_for_on(list) } while (list = ECL_CONS_CDR(list), ECL_CONSP(list))
 
 /*
+ * Loops over a vector.
+ */
+#define loop_across_stack_fifo(var, obj) {                              \
+  cl_index __ecl_idx;                                                   \
+  cl_index __ecl_ndx = obj->vector.fillp;                               \
+  cl_object *__ecl_v = obj->vector.self.t;                              \
+  for(__ecl_idx = 0; __ecl_idx < __ecl_ndx; __ecl_idx++) {              \
+    cl_object var = __ecl_v[__ecl_idx];
+
+
+#define loop_across_stack_filo(var, obj) {                              \
+  cl_index __ecl_idx;                                                   \
+  cl_index __ecl_ndx = obj->vector.fillp;                               \
+  cl_object *__ecl_v = obj->vector.self.t;                              \
+  for(__ecl_idx = __ecl_ndx; __ecl_idx > 0; __ecl_idx--) {              \
+    cl_object var = __ecl_v[__ecl_idx-1];
+
+#define end_loop_across_stack() }}
+
+/*
  * Static constant definition.
  */
 #ifdef __cplusplus
@@ -91,35 +111,91 @@
 #define ecl_cast_ptr(type,n) ((type)(n))
 #endif
 
+#define ecl_constexpr_string(name)                                      \
+  ((struct ecl_base_string)                                             \
+   { (int8_t)t_base_string, 0, ecl_aet_bc, 0, ECL_NIL,                  \
+     (cl_index)((sizeof(name)-1)), (cl_index)((sizeof(name)-1)),        \
+     (ecl_base_char*)(name) })
+
+#ifdef ECL_THREADS
+#define ecl_constexpr_symbol(type, name, value)                         \
+  ((struct ecl_symbol)                                                  \
+   { (int8_t)t_symbol, 0, type, 0,                                      \
+     value, ECL_NIL /*gfdef*/, NULL /*undefined_function_entry*/,       \
+     ECL_NIL, ECL_NIL, ECL_NIL, (cl_object)&ecl_constexpr_string(name), \
+     ECL_NIL, ECL_NIL, ECL_MISSING_SPECIAL_BINDING } )
+#else
+#define ecl_constexpr_symbol(type, name, value)                         \
+  ((struct ecl_symbol)                                                  \
+   { (int8_t)t_symbol, 0, type, 0,                                      \
+     value, ECL_NIL /*gfdef*/, NULL /*undefined_function_entry*/,       \
+     ECL_NIL, ECL_NIL, ECL_NIL, (cl_object)&ecl_constexpr_string(name), \
+     ECL_NIL, ECL_NIL } )
+#endif
+
+#define ecl_def_variable(name, value, chars, len)                       \
+        ecl_def_ct_base_string (name ## _var_name, chars, len,static,const); \
+        ecl_def_ct_token(name, ecl_stp_special, name ## _var_name, value,,)
+
+#define ecl_def_constant(name, value, chars, len)                       \
+        ecl_def_ct_base_string (name ## _var_name, chars, len,static,const); \
+        ecl_def_ct_token(name, ecl_stp_constant, name ## _var_name, value,,const)
+
+#ifdef ECL_THREADS
+#define ecl_def_ct_token(name,stype,sname,value,static,const)           \
+        static const struct ecl_symbol name ## _data = {                \
+                (int8_t)t_symbol, 0, stype, 0,                          \
+                value, ECL_NIL, NULL /*ecl_undefined_function_entry*/,  \
+                ECL_NIL, ECL_NIL, ECL_NIL, sname, ECL_NIL, ECL_NIL,     \
+                ECL_MISSING_SPECIAL_BINDING };                          \
+        static const cl_object name = (cl_object)(& name ## _data)
+#else
+#define ecl_def_ct_token(name,stype,sname,value,static,const)           \
+        static const struct ecl_symbol name ## _data = {                \
+                (int8_t)t_symbol, 0, stype, 0,                          \
+                value, ECL_NIL, NULL /*ecl_undefined_function_entry*/,  \
+                ECL_NIL, ECL_NIL, ECL_NIL, sname, ECL_NIL, ECL_NIL };   \
+        static const cl_object name = (cl_object)(& name ## _data)
+#endif
+
+#define ecl_def_function(name, cname, static, const)                    \
+        static const struct ecl_cfunfixed name ##_data = {              \
+                (int8_t)t_cfunfixed, 0, 0, 0,                           \
+                /*name*/ECL_NIL, /*block*/ECL_NIL,                      \
+                /*entry*/(cl_objectfn)cname,                            \
+                /*funfixed_entry*/(cl_objectfn_fixed)NULL,              \
+                ECL_NIL, ECL_NIL };                                     \
+        static const cl_object name = (cl_object)(& name ## _data)
+
 #define ecl_def_string_array(name,static,const)                         \
         static const union {                                            \
                 struct ecl_base_string elt;                             \
                 cl_fixnum padding[(sizeof(struct ecl_base_string)+3)/4*4]; \
         } name[]
 
-#define ecl_def_string_array_elt(chars) { {                      \
-                (int8_t)t_base_string, 0, ecl_aet_bc, 0,            \
-                        ECL_NIL, (cl_index)(sizeof(chars))-1,      \
-                        (cl_index)(sizeof(chars))-1,            \
+#define ecl_def_string_array_elt(chars) { {                         \
+                        (int8_t)t_base_string, 0, ecl_aet_bc, 0,    \
+                        ECL_NIL, (cl_index)(sizeof(chars))-1,       \
+                        (cl_index)(sizeof(chars))-1,                \
                         (ecl_base_char*)(chars) } }
 
-#define ecl_def_ct_base_string(name,chars,len,static,const)     \
-        static const struct ecl_base_string name ## _data = {    \
+#define ecl_def_ct_base_string(name,chars,len,static,const)         \
+        static const struct ecl_base_string name ## _data = {       \
                 (int8_t)t_base_string, 0, ecl_aet_bc, 0,            \
-                ECL_NIL, (cl_index)(len), (cl_index)(len),         \
-                (ecl_base_char*)(chars) };                      \
+                ECL_NIL, (cl_index)(len), (cl_index)(len),          \
+                (ecl_base_char*)(chars) };                          \
         static const cl_object name = (cl_object)(& name ## _data)
 
-#define ecl_def_ct_single_float(name,f,static,const)            \
-        static const struct ecl_singlefloat name ## _data = {    \
-                (int8_t)t_singlefloat, 0, 0, 0,                 \
-                (float)(f) };                                   \
+#define ecl_def_ct_single_float(name,f,static,const)                    \
+        static const struct ecl_singlefloat name ## _data = {           \
+                (int8_t)t_singlefloat, 0, 0, 0,                         \
+                (float)(f) };                                           \
         static const cl_object name = (cl_object)(& name ## _data)
 
-#define ecl_def_ct_double_float(name,f,static,const)            \
-        static const struct ecl_doublefloat name ## _data = {    \
-                (int8_t)t_doublefloat, 0, 0, 0,                 \
-                (double)(f) };                                  \
+#define ecl_def_ct_double_float(name,f,static,const)                    \
+        static const struct ecl_doublefloat name ## _data = {           \
+                (int8_t)t_doublefloat, 0, 0, 0,                         \
+                (double)(f) };                                          \
         static const cl_object name = (cl_object)(& name ## _data)
 
 #define ecl_def_ct_long_float(name,f,static,const)                      \

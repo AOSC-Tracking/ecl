@@ -23,34 +23,39 @@ extern "C" {
 #define unlikely_if(x) if (ecl_unlikely(x))
 
 /* booting */
+extern ECL_API cl_object ecl_module_process;
+extern ECL_API cl_object ecl_module_stacks;
+extern ECL_API cl_object ecl_module_dummy;
+extern ECL_API cl_object ecl_module_gc;
+extern ECL_API cl_object ecl_module_unixint;
+#ifdef ECL_THREADS
+extern ECL_API cl_object ecl_module_thread;
+#endif
+extern ECL_API cl_object ecl_module_bignum;
+extern ECL_API cl_object ecl_module_ffi;
+extern ECL_API cl_object ecl_module_aux;
+
 extern void init_all_symbols(void);
-extern void init_alloc(int pass);
 extern void init_backq(void);
 extern void init_big();
 extern void init_clos(void);
 extern void init_error(void);
 extern void init_eval(void);
 extern void init_file(void);
-#ifndef GBC_BOEHM
-extern void init_GC(void);
-#endif
+extern void init_gc(void);
 extern void init_macros(void);
 extern void init_read(void);
-extern void init_stacks(cl_env_ptr);
-extern void init_unixint(int pass);
 extern void init_unixtime(void);
 extern void init_compiler(void);
 extern void init_process(void);
-#ifdef ECL_THREADS
-extern void init_threads(void);
-#endif
+extern void init_modules(void);
 extern void ecl_init_env(cl_env_ptr);
 extern void init_lib_LSP(cl_object);
 
 extern cl_env_ptr _ecl_alloc_env(cl_env_ptr parent);
 extern void _ecl_dealloc_env(cl_env_ptr);
 
-/* alloc.d/alloc_2.d */
+/* mem_gc.d */
 
 #ifdef GBC_BOEHM
 #define ECL_COMPACT_OBJECT_EXTRA(x) ((void*)((x)->array.displaced))
@@ -298,9 +303,6 @@ struct cl_compiler_ref {
 
 extern void _ecl_unexpected_return() ecl_attr_noreturn;
 extern cl_object _ecl_strerror(int code);
-extern ECL_API cl_object si_serror _ECL_ARGS
-((cl_narg narg, cl_object cformat, cl_object eformat, ...));
-
 
 /* eval.d */
 
@@ -482,8 +484,8 @@ extern cl_object _ecl_long_double_to_integer(long double d);
 
 extern cl_fixnum ecl_option_values[ECL_OPT_LIMIT+1];
 
-extern void ecl_init_bignum_registers(cl_env_ptr env);
-extern void ecl_clear_bignum_registers(cl_env_ptr env);
+extern cl_object ecl_init_bignum_registers(cl_env_ptr env);
+extern cl_object ecl_free_bignum_registers(cl_env_ptr env);
 
 /* threads/mutex.d */
 
@@ -552,12 +554,16 @@ extern cl_object ecl_deserialize(uint8_t *data);
 /* stacks.d */
 #define CL_NEWENV_BEGIN {\
         const cl_env_ptr the_env = ecl_process_env(); \
-        cl_index __i = ecl_stack_push_values(the_env); \
+        cl_index __i = ecl_vms_push_values(the_env); \
 
 #define CL_NEWENV_END \
-        ecl_stack_pop_values(the_env,__i); }
+        ecl_vms_pop_values(the_env,__i); }
 
-extern void ecl_cs_set_org(cl_env_ptr env);
+extern void ecl_cs_init(cl_env_ptr env);
+extern void ecl_frs_set_limit(cl_env_ptr env, cl_index n);
+extern void ecl_bds_set_limit(cl_env_ptr env, cl_index n);
+extern void ecl_vms_set_limit(cl_env_ptr env, cl_index n);
+extern void ecl_cs_set_size(cl_env_ptr env, cl_index n);
 
 #ifndef RLIM_SAVED_MAX
 # define RLIM_SAVED_MAX RLIM_INFINITY
@@ -572,13 +578,6 @@ extern void ecl_cs_set_org(cl_env_ptr env);
 #ifdef ECL_THREADS
 extern ECL_API cl_object mp_suspend_loop();
 extern ECL_API cl_object mp_break_suspend_loop();
-
-# ifdef ECL_WINDOWS_THREADS
-#  define ecl_thread_exit() ExitThread(0);
-# else
-#  define ecl_thread_exit() pthread_exit(NULL);
-# endif  /* ECL_WINDOWS_THREADS */
-
 #endif
 
 /* time.d */
@@ -592,7 +591,7 @@ extern void ecl_get_internal_real_time(struct ecl_timeval *time);
 extern void ecl_get_internal_run_time(struct ecl_timeval *time);
 extern void ecl_musleep(double time);
 
-#define UTC_time_to_universal_time(x) ecl_plus(ecl_make_integer(x),cl_core.Jan1st1970UT)
+#define UTC_time_to_universal_time(x) ecl_plus(ecl_make_integer(x),ecl_ct_Jan1st1970UT)
 extern cl_fixnum ecl_runtime(void);
 
 /* unixfsys.d */
@@ -748,9 +747,30 @@ extern void ecl_interrupt_process(cl_object process, cl_object function);
 
 #include <ecl/threads.h>
 
+/* sigmask */
+
+#ifdef HAVE_SIGPROCMASK
+# include <signal.h>
+# ifdef ECL_THREADS
+static inline int
+ecl_sigmask(int how, const sigset_t *set, sigset_t *oldset)
+{
+  return pthread_sigmask(how, set, oldset);
+}
+# else
+static inline int
+ecl_sigmask(int how, const sigset_t *set, sigset_t *oldset)
+{
+  return sigprocmask(how, set, oldset);
+}
+# endif
+#endif
+
+/* global locks */
+
 #ifdef ECL_THREADS
-# define ECL_WITH_GLOBAL_LOCK_BEGIN(the_env)                    \
-        ECL_WITH_NATIVE_LOCK_BEGIN(the_env, &cl_core.global_lock)
+# define ECL_WITH_GLOBAL_LOCK_BEGIN(the_env)                            \
+        ECL_WITH_NATIVE_LOCK_BEGIN(the_env, &ecl_core.global_lock)
 # define ECL_WITH_GLOBAL_LOCK_END               \
         ECL_WITH_NATIVE_LOCK_END
 # define ECL_WITH_LOCK_BEGIN(the_env,lock) {             \
@@ -775,21 +795,21 @@ extern void ecl_interrupt_process(cl_object process, cl_object function);
         ECL_UNWIND_PROTECT_THREAD_SAFE_EXIT {            \
                 ecl_mutex_unlock(__ecl_the_lock);        \
         } ECL_UNWIND_PROTECT_THREAD_SAFE_END; }
-# define ECL_WITH_GLOBAL_ENV_RDLOCK_BEGIN(the_env) {      \
-        const cl_env_ptr __ecl_pack_env = the_env;        \
+# define ECL_WITH_GLOBAL_ENV_RDLOCK_BEGIN(the_env) {                    \
+        const cl_env_ptr __ecl_pack_env = the_env;                      \
         ecl_bds_bind(__ecl_pack_env, ECL_INTERRUPTS_ENABLED, ECL_NIL);  \
-        ecl_rwlock_lock_read(&cl_core.global_env_lock);
-# define ECL_WITH_GLOBAL_ENV_RDLOCK_END                   \
-        ecl_rwlock_unlock_read(&cl_core.global_env_lock); \
-        ecl_bds_unwind1(__ecl_pack_env);                  \
+        ecl_rwlock_lock_read(&ecl_core.global_env_lock);
+# define ECL_WITH_GLOBAL_ENV_RDLOCK_END                    \
+        ecl_rwlock_unlock_read(&ecl_core.global_env_lock); \
+        ecl_bds_unwind1(__ecl_pack_env);                   \
         ecl_check_pending_interrupts(__ecl_pack_env); }
 # define ECL_WITH_GLOBAL_ENV_WRLOCK_BEGIN(the_env) {      \
         const cl_env_ptr __ecl_pack_env = the_env;        \
         ecl_bds_bind(__ecl_pack_env, ECL_INTERRUPTS_ENABLED, ECL_NIL);  \
-        ecl_rwlock_lock_write(&cl_core.global_env_lock);
-# define ECL_WITH_GLOBAL_ENV_WRLOCK_END                    \
-        ecl_rwlock_unlock_write(&cl_core.global_env_lock); \
-        ecl_bds_unwind1(__ecl_pack_env);                   \
+        ecl_rwlock_lock_write(&ecl_core.global_env_lock);
+# define ECL_WITH_GLOBAL_ENV_WRLOCK_END                     \
+        ecl_rwlock_unlock_write(&ecl_core.global_env_lock); \
+        ecl_bds_unwind1(__ecl_pack_env);                    \
         ecl_check_pending_interrupts(__ecl_pack_env); }
 #else
 # define ECL_WITH_GLOBAL_LOCK_BEGIN(the_env)

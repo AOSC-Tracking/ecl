@@ -53,9 +53,9 @@
 typedef struct cl_compiler_env *cl_compiler_ptr;
 
 #define asm_begin(env) current_pc(env)
-#define current_pc(env) ECL_STACK_INDEX(env)
+#define current_pc(env) ecl_vms_index(env)
 #define set_pc(env,n) asm_clear(env,n)
-#define asm_ref(env,n) (cl_fixnum)((env)->stack[n])
+#define asm_ref(env,n) (cl_fixnum)((env)->run_stack.org[n])
 static void asm_clear(cl_env_ptr env, cl_index h);
 static void asm_op(cl_env_ptr env, cl_fixnum op);
 static void asm_op2(cl_env_ptr env, int op, int arg);
@@ -192,7 +192,7 @@ asm_end(cl_env_ptr env, cl_index beginning, cl_object definition) {
   output->bytecodes.flex = ECL_NIL;
   output->bytecodes.nlcl = ecl_make_fixnum(c_env->env_width);
   for (i = 0, code = (cl_opcode *)output->bytecodes.code; i < code_size; i++) {
-    code[i] = (cl_opcode)(cl_fixnum)(env->stack[beginning+i]);
+    code[i] = (cl_opcode)(cl_fixnum)(env->run_stack.org[beginning+i]);
   }
   output->bytecodes.entry =  _ecl_bytecodes_dispatch_vararg;
   ecl_set_function_source_file_info(output, (file == OBJNULL)? ECL_NIL : file,
@@ -206,12 +206,12 @@ asm_end(cl_env_ptr env, cl_index beginning, cl_object definition) {
 static void
 asm_op(cl_env_ptr env, cl_fixnum code) {
   cl_object v = (cl_object)code;
-  ECL_STACK_PUSH(env,v);
+  ecl_vms_push(env,v);
 }
 
 static void
 asm_clear(cl_env_ptr env, cl_index h) {
-  ECL_STACK_SET_INDEX(env, h);
+  ecl_vms_unwind(env, h);
 }
 
 static void
@@ -257,7 +257,7 @@ asm_complete(cl_env_ptr env, int op, cl_index pc) {
   else if (ecl_unlikely(delta < -MAX_OPARG || delta > MAX_OPARG))
     FEprogram_error("Too large jump", 0);
   else {
-    env->stack[pc] = (cl_object)(cl_fixnum)delta;
+    env->run_stack.org[pc] = (cl_object)(cl_fixnum)delta;
   }
 }
 
@@ -1446,7 +1446,7 @@ c_catch(cl_env_ptr env, cl_object args, int flags) {
 static int
 c_compiler_let(cl_env_ptr env, cl_object args, int flags) {
   cl_object bindings;
-  cl_index old_bds_top_index = env->bds_top - env->bds_org;
+  cl_index old_bds_ndx = env->bds_stack.top - env->bds_stack.org;
 
   for (bindings = pop(&args); !Null(bindings); ) {
     cl_object form = pop(&bindings);
@@ -1455,7 +1455,7 @@ c_compiler_let(cl_env_ptr env, cl_object args, int flags) {
     ecl_bds_bind(env, var, value);
   }
   flags = compile_toplevel_body(env, args, flags);
-  ecl_bds_unwind(env, old_bds_top_index);
+  ecl_bds_unwind(env, old_bds_ndx);
   return flags;
 }
 
@@ -2813,7 +2813,7 @@ save_bytecodes(cl_env_ptr env, cl_index start, cl_index end)
   cl_object bytecodes = ecl_alloc_simple_vector(l, ecl_aet_index);
   cl_index *p;
   for (p = bytecodes->vector.self.index; end > start; end--, p++) {
-    *p = (cl_index)ECL_STACK_POP_UNSAFE(env);
+    *p = (cl_index)ecl_vms_popu(env);
   }
   return bytecodes;
 }
@@ -2824,7 +2824,7 @@ restore_bytecodes(cl_env_ptr env, cl_object bytecodes)
   cl_index *p = bytecodes->vector.self.index;
   cl_index l;
   for (l = bytecodes->vector.dim; l; l--) {
-    ECL_STACK_PUSH(env, (cl_object)p[l-1]);
+    ecl_vms_push(env, (cl_object)p[l-1]);
   }
   ecl_dealloc(bytecodes);
 }
@@ -3096,10 +3096,11 @@ c_cons_cdr(cl_env_ptr env, cl_object args, int flags)
 cl_object
 si_need_to_make_load_form_p(cl_object object)
 {
-  cl_object load_form_cache = cl__make_hash_table(@'eq',
-                                                  ecl_make_fixnum(16),
-                                                  cl_core.rehash_size,
-                                                  cl_core.rehash_threshold);
+  cl_object load_form_cache =
+    cl__make_hash_table(@'eq',
+                        ecl_make_fixnum(16),
+                        ecl_ct_default_rehash_size,
+                        ecl_ct_default_rehash_threshold);
   cl_object waiting_objects = ecl_list1(object);
   cl_type type = t_start;
 
@@ -3811,8 +3812,8 @@ init_compiler()
   cl_object dispatch_table =
     cl_core.compiler_dispatch =
     cl__make_hash_table(@'eq', ecl_make_fixnum(128), /* size */
-                        cl_core.rehash_size,
-                        cl_core.rehash_threshold);
+                        ecl_ct_default_rehash_size,
+                        ecl_ct_default_rehash_threshold);
   int i;
   for (i = 0; database[i].symbol; i++) {
     ecl_sethash(database[i].symbol, dispatch_table, ecl_make_fixnum(i));

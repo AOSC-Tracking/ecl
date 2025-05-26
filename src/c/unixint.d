@@ -41,7 +41,7 @@
  * sections of code which are interruptible, and in which it is safe
  * for the handler to run arbitrary code, protect anything else. In
  * principle this "marking" can be done using POSIX functions such as
- * pthread_sigmask() or sigprocmask().
+ * pthread_sigmask() or sigprocmask() abstracted with ecl_sigmask().
  *
  * However in practice this is slow, as it involves at least a
  * function call, resolving thread-local variables, etc, etc, and it
@@ -257,7 +257,7 @@ static ECL_INLINE bool
 interrupts_disabled_by_lisp(cl_env_ptr the_env)
 {
   return !ecl_option_values[ECL_OPT_BOOTED] ||
-    Null(ECL_SYM_VAL(the_env, @'ext::*interrupts-enabled*'));
+    Null(ECL_SYM_VAL(the_env, ECL_INTERRUPTS_ENABLED));
 }
 
 static void early_signal_error() ecl_attr_noreturn;
@@ -265,8 +265,8 @@ static void early_signal_error() ecl_attr_noreturn;
 static void
 early_signal_error()
 {
-  ecl_internal_error("Got signal before environment was installed"
-                     " on our thread");
+  ecl_internal_error
+    ("Got signal before environment was installed on our thread");
 }
 
 static void illegal_signal_code(cl_object code) ecl_attr_noreturn;
@@ -307,11 +307,7 @@ unblock_signal(cl_env_ptr the_env, int signal)
    * We do not really "unblock" the signal, but rather restore
    * ECL's default sigmask.
    */
-# ifdef ECL_THREADS
-  pthread_sigmask(SIG_SETMASK, the_env->default_sigmask, NULL);
-# else
-  sigprocmask(SIG_SETMASK, the_env->default_sigmask, NULL);
-# endif
+  ecl_sigmask(SIG_SETMASK, the_env->default_sigmask, NULL);
 }
 #endif
 
@@ -366,15 +362,14 @@ handle_all_queued(cl_env_ptr env)
 static void
 handle_all_queued_interrupt_safe(cl_env_ptr env)
 {
-  /* We have to save and later restore thread-local variables to
-   * ensure that they don't get overwritten by the interrupting
-   * code */
-  /* INV: - IHS stack manipulations are interrupt safe
-   *      - The rest of the thread local variables are
-   *        guaranteed to be used in an interrupt safe way. This
-   *        is not true for the compiler environment and ffi
-   *        data, but it is unclear whether the DFFI or compiler
-   *        are thread safe anyway. */
+  /* We have to save and later restore thread-local variables to ensure that
+   * they don't get overwritten by the interrupting code. */
+  /* FIXME introduce save/load procedure in modules. */
+  /* INV IHS stack manipulations are interrupt safe; the rest of the thread
+   * local variables are guaranteed to be used in an interrupt safe way[1].
+   *
+   * [1] This is not true for the compiler environment and ffi data, but it is
+   * unclear whether the DFFI or the compiler are thread safe anyway. */
   cl_object fun = env->function;
   cl_index nvalues = env->nvalues;
   cl_object values[ECL_MULTIPLE_VALUES_LIMIT];
@@ -387,28 +382,29 @@ handle_all_queued_interrupt_safe(cl_env_ptr env)
    * not init and clear them before calling the interrupting
    * code we would risk memory leaks. */
   cl_object big_register[ECL_BIGNUM_REGISTER_NUMBER];
-  memcpy(big_register, env->big_register, ECL_BIGNUM_REGISTER_NUMBER*sizeof(cl_object));
+  cl_index big_register_size = ECL_BIGNUM_REGISTER_NUMBER*sizeof(cl_object);
+  ecl_copy(big_register, env->big_register, big_register_size);
   ecl_init_bignum_registers(env);
-  /* We might have been interrupted while we push/pop in the
-   * stack. Increasing env->stack_top ensures that we don't
-   * overwrite the topmost stack value. */
-  env->stack_top++;
+  /* We might have been interrupted while we push/pop in the stack. Increasing
+   * env->run_stack.top ensures that we don't overwrite the topmost stack
+   * value. */
+  env->run_stack.top++;
   /* We also need to save and restore the (top+1)'th frame and
    * binding stack value to prevent overwriting it.
    * INV: Due to the stack safety areas we don't need to check
    * for env->frs/bds_limit */
   struct ecl_frame top_frame;
-  memcpy(&top_frame, env->frs_top+1, sizeof(struct ecl_frame));
+  memcpy(&top_frame, env->frs_stack.top+1, sizeof(struct ecl_frame));
   struct ecl_bds_frame top_binding;
-  memcpy(&top_binding, env->bds_top+1, sizeof(struct ecl_bds_frame));
+  memcpy(&top_binding, env->bds_stack.top+1, sizeof(struct ecl_bds_frame));
   /* Finally we can handle the queued signals ... */
   handle_all_queued(env);
   /* ... and restore everything again */
-  memcpy(env->bds_top+1, &top_binding, sizeof(struct ecl_bds_frame));
-  memcpy(env->frs_top+1, &top_frame, sizeof(struct ecl_frame));
-  env->stack_top--;
-  ecl_clear_bignum_registers(env);
-  memcpy(env->big_register, big_register, ECL_BIGNUM_REGISTER_NUMBER*sizeof(cl_object));
+  memcpy(env->bds_stack.top+1, &top_binding, sizeof(struct ecl_bds_frame));
+  memcpy(env->frs_stack.top+1, &top_frame, sizeof(struct ecl_frame));
+  env->run_stack.top--;
+  ecl_free_bignum_registers(env);
+  ecl_copy(env->big_register, big_register, big_register_size);
   env->packages_to_be_created_p = packages_to_be_created_p;
   env->packages_to_be_created = packages_to_be_created;
   env->stack_frame = stack_frame;
@@ -445,8 +441,7 @@ queue_signal(cl_env_ptr env, cl_object code, int allocate)
     ECL_RPLACA(record, code);
     ECL_RPLACD(record, ECL_NIL);
     env->interrupt_struct->pending_interrupt =
-      ecl_nconc(env->interrupt_struct->pending_interrupt,
-                record);
+      ecl_nconc(env->interrupt_struct->pending_interrupt, record);
   }
 
 #ifdef ECL_THREADS
@@ -535,7 +530,7 @@ handler_fn_prototype(non_evil_signal_handler, int sig, siginfo_t *siginfo, void 
   unlikely_if (zombie_process(the_env))
     return;
   signal_object = ecl_gethash_safe(ecl_make_fixnum(sig),
-                                   cl_core.known_signals,
+                                   ecl_core.known_signals,
                                    ECL_NIL);
   handle_or_queue(the_env, signal_object, sig);
   errno = old_errno;
@@ -553,7 +548,7 @@ handler_fn_prototype(evil_signal_handler, int sig, siginfo_t *siginfo, void *dat
   unlikely_if (zombie_process(the_env))
     return;
   signal_object = ecl_gethash_safe(ecl_make_fixnum(sig),
-                                   cl_core.known_signals,
+                                   ecl_core.known_signals,
                                    ECL_NIL);
   handle_signal_now(signal_object);
   errno = old_errno;
@@ -620,7 +615,7 @@ asynchronous_signal_servicing_thread()
       sigdelset(&handled_set, SIGSEGV);
       sigdelset(&handled_set, SIGBUS);
     }
-    pthread_sigmask(SIG_BLOCK, &handled_set, NULL);
+    ecl_sigmask(SIG_BLOCK, &handled_set, NULL);
   }
   /*
    * We create the object for communication. We need a lock to prevent other
@@ -648,7 +643,7 @@ asynchronous_signal_servicing_thread()
       break;
     }
     signal_code = ecl_gethash_safe(ecl_make_fixnum(signal_thread_msg.signo),
-                                   cl_core.known_signals,
+                                   ecl_core.known_signals,
                                    ECL_NIL);
     if (!Null(signal_code)) {
       mp_process_run_function(3, @'si::handle-signal',
@@ -829,16 +824,16 @@ handler_fn_prototype(sigsegv_handler, int sig, siginfo_t *info, void *aux)
 # endif /* ECL_USE_MPROTECT */
 # ifdef ECL_DOWN_STACK
   if (sig == SIGSEGV &&
-      (char*)info->si_addr > the_env->cs_barrier &&
-      (char*)info->si_addr <= the_env->cs_org) {
+      (char*)info->si_addr > the_env->c_stack.max &&
+      (char*)info->si_addr <= the_env->c_stack.org) {
     unblock_signal(the_env, sig);
     ecl_unrecoverable_error(the_env, stack_overflow_msg);
     return;
   }
 # else
   if (sig == SIGSEGV &&
-      (char*)info->si_addr < the_env->cs_barrier &&
-      (char*)info->si_addr >= the_env->cs_org) {
+      (char*)info->si_addr < the_env->c_stack.max &&
+      (char*)info->si_addr >= the_env->c_stack.org) {
     unblock_signal(the_env, sig);
     ecl_unrecoverable_error(the_env, stack_overflow_msg);
     return;
@@ -870,7 +865,7 @@ cl_object
 si_check_pending_interrupts(void)
 {
   const cl_env_ptr the_env = ecl_process_env();
-  handle_all_queued(ecl_process_env());
+  handle_all_queued(the_env);
   ecl_return0(the_env);
 }
 
@@ -907,25 +902,25 @@ do_catch_signal(int code, cl_object action, cl_object process)
       return ECL_T;
     } else {
       sigset_t handled_set;
-      pthread_sigmask(SIG_SETMASK, NULL, &handled_set);
+      ecl_sigmask(SIG_SETMASK, NULL, &handled_set);
       if (action == @':mask') {
         sigaddset(&handled_set, code);
       } else {
         sigdelset(&handled_set, code);
       }
-      pthread_sigmask(SIG_SETMASK, &handled_set, NULL);
+      ecl_sigmask(SIG_SETMASK, &handled_set, NULL);
       return ECL_T;
     }
 # else
     {
       sigset_t handled_set;
-      sigprocmask(SIG_SETMASK, NULL, &handled_set);
+      ecl_sigmask(SIG_SETMASK, NULL, &handled_set);
       if (action == @':mask') {
         sigaddset(&handled_set, code);
       } else {
         sigdelset(&handled_set, code);
       }
-      sigprocmask(SIG_SETMASK, &handled_set, NULL);
+      ecl_sigmask(SIG_SETMASK, &handled_set, NULL);
       return ECL_T;
     }
 # endif /* !ECL_THREADS */
@@ -951,8 +946,7 @@ do_catch_signal(int code, cl_object action, cl_object process)
     }
     return ECL_T;
   } else {
-    FEerror("Unknown 2nd argument to EXT:CATCH-SIGNAL: ~A", 1,
-            action);
+    FEerror("Unknown 2nd argument to EXT:CATCH-SIGNAL: ~A", 1, action);
   }
 }
 
@@ -960,7 +954,7 @@ cl_object
 si_get_signal_handler(cl_object code)
 {
   const cl_env_ptr the_env = ecl_process_env();
-  cl_object handler = ecl_gethash_safe(code, cl_core.known_signals, OBJNULL);
+  cl_object handler = ecl_gethash_safe(code, ecl_core.known_signals, OBJNULL);
   unlikely_if (handler == OBJNULL) {
     illegal_signal_code(code);
   }
@@ -971,11 +965,11 @@ cl_object
 si_set_signal_handler(cl_object code, cl_object handler)
 {
   const cl_env_ptr the_env = ecl_process_env();
-  cl_object action = ecl_gethash_safe(code, cl_core.known_signals, OBJNULL);
+  cl_object action = ecl_gethash_safe(code, ecl_core.known_signals, OBJNULL);
   unlikely_if (action == OBJNULL) {
     illegal_signal_code(code);
   }
-  ecl_sethash(code, cl_core.known_signals, handler);
+  ecl_sethash(code, ecl_core.known_signals, handler);
   si_catch_signal(2, code, ECL_T);
   ecl_return0(the_env);
 }
@@ -985,7 +979,7 @@ si_set_signal_handler(cl_object code, cl_object handler)
   {
     const cl_env_ptr the_env = ecl_process_env();
     int code_int;
-    unlikely_if (ecl_gethash_safe(code, cl_core.known_signals, OBJNULL) == OBJNULL) {
+    unlikely_if (ecl_gethash_safe(code, ecl_core.known_signals, OBJNULL) == OBJNULL) {
       illegal_signal_code(code);
     }
     code_int = ecl_fixnum(code);
@@ -993,19 +987,16 @@ si_set_signal_handler(cl_object code, cl_object handler)
 # ifdef SIGSEGV
     unlikely_if ((code == ecl_make_fixnum(SIGSEGV)) &&
                  ecl_option_values[ECL_OPT_INCREMENTAL_GC])
-      FEerror("It is not allowed to change the behavior of SIGSEGV.",
-              0);
+      FEerror("It is not allowed to change the behavior of SIGSEGV.", 0);
 # endif
 # ifdef SIGBUS
     unlikely_if (code_int == SIGBUS)
-      FEerror("It is not allowed to change the behavior of SIGBUS.",
-              0);
+      FEerror("It is not allowed to change the behavior of SIGBUS.", 0);
 # endif
 #endif
 #if defined(ECL_THREADS) && !defined(ECL_MS_WINDOWS_HOST)
     unlikely_if (code_int == ecl_option_values[ECL_OPT_THREAD_INTERRUPT_SIGNAL]) {
-      FEerror("It is not allowed to change the behavior of signal ~D", 1,
-              code);
+      FEerror("It is not allowed to change the behavior of signal ~D", 1, code);
     }
 #endif
 #ifdef SIGFPE
@@ -1037,40 +1028,34 @@ wakeup_noop(ULONG_PTR foo)
 static bool
 do_interrupt_thread(cl_object process)
 {
+  cl_env_ptr process_env = process->process.env;
 # ifdef ECL_WINDOWS_THREADS
 #  ifndef ECL_USE_GUARD_PAGE
 #   error "Cannot implement ecl_interrupt_process without guard pages"
 #  endif
-  HANDLE thread = process->process.thread;
+  HANDLE thread = process_env->thread;
   CONTEXT context;
-  void *trap_address = process->process.env;
+  void *trap_address = ecl_cast_ptr(void*, process_env);;
   DWORD guard = PAGE_GUARD | PAGE_READWRITE;
   int ok = 1;
   if (SuspendThread(thread) == (DWORD)-1) {
-    FEwin32_error("Unable to suspend thread ~A", 1,
-                  process);
+    FEwin32_error("Unable to suspend thread ~A", 1, process);
     ok = 0;
     goto EXIT;
   }
-  process->process.interrupt = ECL_T;
-  if (!VirtualProtect(process->process.env,
-                      sizeof(struct cl_env_struct),
-                      guard,
-                      &guard))
+  process_env->interrupt_struct->inside_interrupt = true;
+  if (!VirtualProtect(process_env, sizeof(struct cl_env_struct), guard, &guard))
     {
-      FEwin32_error("Unable to protect memory from thread ~A",
-                    1, process);
+      FEwin32_error("Unable to protect memory from thread ~A", 1, process);
       ok = 0;
     }
  RESUME:
   if (!QueueUserAPC(wakeup_function, thread, 0)) {
-    FEwin32_error("Unable to queue APC call to thread ~A",
-                  1, process);
+    FEwin32_error("Unable to queue APC call to thread ~A", 1, process);
     ok = 0;
   }
   if (ResumeThread(thread) == (DWORD)-1)  {
-    FEwin32_error("Unable to resume thread ~A", 1,
-                  process);
+    FEwin32_error("Unable to resume thread ~A", 1, process);
     ok = 0;
     goto EXIT;
   }
@@ -1078,9 +1063,8 @@ do_interrupt_thread(cl_object process)
   return ok;
 # else
   int signal = ecl_option_values[ECL_OPT_THREAD_INTERRUPT_SIGNAL];
-  if (pthread_kill(process->process.thread, signal)) {
-    FElibc_error("Unable to interrupt process ~A", 1,
-                 process);
+  if (pthread_kill(process_env->thread, signal)) {
+    FElibc_error("Unable to interrupt process ~A", 1, process);
   }
   return 1;
 # endif
@@ -1121,10 +1105,10 @@ void
 ecl_wakeup_process(cl_object process)
 {
 # ifdef ECL_WINDOWS_THREADS
-  HANDLE thread = process->process.thread;
+  cl_env_ptr process_env = process->process.env;
+  HANDLE thread = process_env->thread;
   if (!QueueUserAPC(wakeup_noop, thread, 0)) {
-    FEwin32_error("Unable to queue APC call to thread ~A",
-                  1, process);
+    FEwin32_error("Unable to queue APC call to thread ~A", 1, process);
   }
 # else
   do_interrupt_thread(process);
@@ -1146,9 +1130,8 @@ _ecl_w32_exception_filter(struct _EXCEPTION_POINTERS* ep)
     {
       /* Access to guard page */
     case STATUS_GUARD_PAGE_VIOLATION: {
-      cl_object process = the_env->own_process;
-      if (!Null(process->process.interrupt)) {
-        process->process.interrupt = ECL_NIL;
+      if(the_env->interrupt_struct->inside_interrupt) {
+        the_env->interrupt_struct->inside_interrupt = false;
         handle_all_queued_interrupt_safe(the_env);
       }
       return EXCEPTION_CONTINUE_EXECUTION;
@@ -1208,8 +1191,7 @@ static cl_object
 W32_handle_in_new_thread(cl_object signal_code)
 {
   int outside_ecl = ecl_import_current_thread(@'si::handle-signal', ECL_NIL);
-  mp_process_run_function(3, @'si::handle-signal',
-                          @'si::handle-signal',
+  mp_process_run_function(3, @'si::handle-signal', @'si::handle-signal',
                           signal_code);
   if (outside_ecl) ecl_release_current_thread();
 }
@@ -1313,13 +1295,9 @@ install_asynchronous_signal_handlers()
 # endif
 #endif
 #ifdef HAVE_SIGPROCMASK
-  sigset_t *sigmask = cl_core.default_sigmask = &main_thread_sigmask;
-  cl_core.default_sigmask_bytes = sizeof(sigset_t);
-# ifdef ECL_THREADS
-  pthread_sigmask(SIG_SETMASK, NULL, sigmask);
-# else
-  sigprocmask(SIG_SETMASK, NULL, sigmask);
-# endif
+  sigset_t *sigmask = ecl_core.first_env->default_sigmask = &main_thread_sigmask;
+  ecl_core.default_sigmask_bytes = sizeof(sigset_t);
+  ecl_sigmask(SIG_SETMASK, NULL, sigmask);
 #endif
 #if defined(ECL_THREADS) && defined(HAVE_SIGPROCMASK)
   ecl_mutex_init(&signal_thread_lock, TRUE);
@@ -1330,11 +1308,7 @@ install_asynchronous_signal_handlers()
   }
 #endif
 #ifdef HAVE_SIGPROCMASK
-# if defined(ECL_THREADS)
-  pthread_sigmask(SIG_SETMASK, sigmask, NULL);
-# else
-  sigprocmask(SIG_SETMASK, sigmask, NULL);
-# endif
+  ecl_sigmask(SIG_SETMASK, sigmask, NULL);
 #endif
 #ifdef ECL_WINDOWS_THREADS
   old_W32_exception_filter =
@@ -1357,19 +1331,13 @@ install_signal_handling_thread()
   ecl_process_env()->default_sigmask = &main_thread_sigmask;
   if (ecl_option_values[ECL_OPT_SIGNAL_HANDLING_THREAD]) {
     cl_object fun =
-      ecl_make_cfun((cl_objectfn_fixed)
-                    asynchronous_signal_servicing_thread,
-                    @'si::signal-servicing',
-                    ECL_NIL,
-                    0);
+      ecl_make_cfun((cl_objectfn_fixed) asynchronous_signal_servicing_thread,
+                    @'si::signal-servicing', ECL_NIL, 0);
     cl_object process =
       signal_thread_process =
-      mp_process_run_function_wait(2,
-                                   @'si::signal-servicing',
-                                   fun);
+      mp_process_run_function_wait(2, @'si::signal-servicing', fun);
     if (Null(process)) {
-      ecl_internal_error("Unable to create signal "
-                         "servicing thread");
+      ecl_internal_error("Unable to create signal servicing thread.");
     }
   }
 #endif
@@ -1417,13 +1385,12 @@ install_synchronous_signal_handlers()
     int signal = ecl_option_values[ECL_OPT_THREAD_INTERRUPT_SIGNAL];
     if (signal == 0) {
       signal = DEFAULT_THREAD_INTERRUPT_SIGNAL;
-      ecl_set_option(ECL_OPT_THREAD_INTERRUPT_SIGNAL,
-                     signal);
+      ecl_set_option(ECL_OPT_THREAD_INTERRUPT_SIGNAL, signal);
     }
     mysignal(signal, process_interrupt_handler);
 #ifdef HAVE_SIGPROCMASK
     sigdelset(&main_thread_sigmask, signal);
-    pthread_sigmask(SIG_SETMASK, &main_thread_sigmask, NULL);
+    ecl_sigmask(SIG_SETMASK, &main_thread_sigmask, NULL);
 #endif
   }
 #endif
@@ -1473,15 +1440,14 @@ static void
 create_signal_code_constants()
 {
   cl_object hash =
-    cl_core.known_signals =
+    ecl_core.known_signals =
     cl__make_hash_table(@'eql', ecl_make_fixnum(128),
-                        cl_core.rehash_size,
-                        cl_core.rehash_threshold);
+                        ecl_ct_default_rehash_size,
+                        ecl_ct_default_rehash_threshold);
   int i;
   for (i = 0; known_signals[i].code >= 0; i++) {
     add_one_signal(hash, known_signals[i].code,
-                   _ecl_intern(known_signals[i].name,
-                               cl_core.ext_package),
+                   _ecl_intern(known_signals[i].name, cl_core.ext_package),
                    known_signals[i].handler);
   }
 #ifdef SIGRTMIN
@@ -1504,17 +1470,108 @@ create_signal_code_constants()
 #endif
 }
 
-void
-init_unixint(int pass)
+/* -- module definition ------------------------------------------------------ */
+
+static cl_object
+create_unixint()
 {
-  if (pass == 0) {
-    install_asynchronous_signal_handlers();
-    install_synchronous_signal_handlers();
-  } else {
-    create_signal_code_constants();
-    install_fpe_signal_handlers();
-    install_signal_handling_thread();
-    ECL_SET(@'ext::*interrupts-enabled*', ECL_T);
-    ecl_process_env()->disable_interrupts = 0;
-  }
+  cl_env_ptr the_env = ecl_core.first_env;
+  the_env->default_sigmask = NULL;
+  the_env->interrupt_struct = NULL;
+  ecl_disable_interrupts_env(the_env);
+  /* Install handlers */
+  install_asynchronous_signal_handlers();
+  install_synchronous_signal_handlers();
+  return ECL_NIL;
 }
+
+static cl_object
+enable_unixint()
+{
+  create_signal_code_constants();
+  install_fpe_signal_handlers();
+  install_signal_handling_thread();
+  ECL_SET(ECL_INTERRUPTS_ENABLED, ECL_T);
+  ecl_process_env()->disable_interrupts = 0;
+  return ECL_NIL;
+}
+
+static cl_object
+init_env_unixint(cl_env_ptr the_env)
+{
+  cl_env_ptr parent_env = ecl_process_env_unsafe();
+  size_t bytes = ecl_core.default_sigmask_bytes;
+  if (bytes == 0) {
+    the_env->default_sigmask = 0;
+  } else if (parent_env) {
+    the_env->default_sigmask = ecl_alloc_atomic(bytes);
+    memcpy(the_env->default_sigmask, parent_env->default_sigmask, bytes);
+  } else {
+    the_env->default_sigmask = ecl_core.first_env->default_sigmask;
+  }
+  the_env->interrupt_struct = ecl_alloc(sizeof(*the_env->interrupt_struct));
+  the_env->interrupt_struct->pending_interrupt = ECL_NIL;
+#ifdef ECL_THREADS
+  ecl_mutex_init(&the_env->interrupt_struct->signal_queue_lock, FALSE);
+#endif
+#ifdef ECL_WINDOWS_THREADS
+  the_env->interrupt_struct->inside_interrupt = false;
+#endif
+  {
+    int size = ecl_option_values[ECL_OPT_SIGNAL_QUEUE_SIZE];
+    the_env->interrupt_struct->signal_queue = cl_make_list(1, ecl_make_fixnum(size));
+  }
+  the_env->fault_address = the_env;
+  the_env->trap_fpe_bits = 0;
+  /* An fresh environment _always_ disables interrupts. They are activated later
+   * on by the thread entry point or ecl_module_unixint. */
+  ecl_disable_interrupts_env(the_env);
+  return ECL_NIL;
+}
+
+static cl_object
+init_cpu_unixint(cl_env_ptr the_env)
+{
+  return ECL_NIL;
+}
+
+static cl_object
+free_cpu_unixint(cl_env_ptr the_env)
+{
+  ecl_disable_interrupts_env(the_env);
+  return ECL_NIL;
+}
+
+static cl_object
+free_env_unixint(cl_env_ptr the_env)
+{
+#ifdef ECL_THREADS
+  ecl_mutex_destroy(&the_env->interrupt_struct->signal_queue_lock);
+#endif
+  return ECL_NIL;
+}
+
+/* KLUDGE UNIXINT and MEM_GC are interwened - GC expects stop_world to work and
+   unixint relies on the GC to allocate its internal structures.
+
+   When we start add MEM_GC module before UNIXINT and enable GC after both are
+   created. That is enough to get GC going. Finally we enable UNIXINT.
+
+   When we adopt a new cpu we first disable MEM_GC, then initialize UNIXINT
+   (allocator works fine despite GC collector being disabled), then initialize
+   GC to register the current thread and enable the GC. -- jd 2024-12-05 */
+
+ecl_def_ct_base_string(str_unixint, "UNIXINT", 7, static, const);
+static struct ecl_module module_unixint = {
+  .name = str_unixint,
+  .create = create_unixint,
+  .enable = enable_unixint,
+  .init_env = init_env_unixint,
+  .init_cpu = init_cpu_unixint,
+  .free_cpu = free_cpu_unixint,
+  .free_env = free_env_unixint,
+  .disable = ecl_module_no_op,
+  .destroy = ecl_module_no_op
+};
+
+cl_object ecl_module_unixint = (cl_object)&module_unixint;

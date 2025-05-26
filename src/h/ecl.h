@@ -62,13 +62,7 @@
 #  include <windows.h>
 # endif
 # ifdef ECL_THREADS
-   typedef HANDLE pthread_t;
-   typedef HANDLE pthread_mutex_t;
-   typedef HANDLE pthread_cond_t; /*Dummy, not really used*/
 #  undef ERROR
-#  ifdef GBC_BOEHM
-#   define CreateThread GC_CreateThread
-#  endif
 # else
 #  error "The Windows ports cannot be built without threads."
 # endif /* ECL_THREADS */
@@ -80,6 +74,7 @@
 #endif
 
 #include <ecl/object.h>
+#include <ecl/nucleus.h>
 #include <ecl/external.h>
 #include <ecl/cons.h>
 #include <ecl/stacks.h>

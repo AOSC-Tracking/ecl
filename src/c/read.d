@@ -910,7 +910,7 @@ static cl_object
 sharp_asterisk_reader(cl_object in, cl_object c, cl_object d)
 {
   cl_env_ptr env = ecl_process_env();
-  cl_index sp = ECL_STACK_INDEX(env);
+  cl_index sp = ecl_vms_index(env);
   cl_object last, elt, x;
   cl_fixnum dim, dimcount, i;
   cl_object rtbl = ecl_current_readtable();
@@ -935,7 +935,7 @@ sharp_asterisk_reader(cl_object in, cl_object c, cl_object d)
         FEreader_error("Character ~:C is not allowed after #*",
                        in, 1, ECL_CODE_CHAR(x));
       }
-    ECL_STACK_PUSH(env, ecl_make_fixnum(x == '1'));
+    ecl_vms_push(env, ecl_make_fixnum(x == '1'));
   }
   if (Null(d)) {
     dim = dimcount;
@@ -951,16 +951,16 @@ sharp_asterisk_reader(cl_object in, cl_object c, cl_object d)
     unlikely_if (dim && (dimcount == 0))
       FEreader_error("Cannot fill the bit-vector #*.", in, 0);
   }
-  last = ECL_STACK_REF(env,-1);
+  last = ECL_VMS_REF(env,-1);
   x = ecl_alloc_simple_vector(dim, ecl_aet_bit);
   for (i = 0; i < dim; i++) {
-    elt = (i < dimcount) ? env->stack[sp+i] : last;
+    elt = (i < dimcount) ? env->run_stack.org[sp+i] : last;
     if (elt == ecl_make_fixnum(0))
       x->vector.self.bit[i/CHAR_BIT] &= ~(0200 >> i%CHAR_BIT);
     else
       x->vector.self.bit[i/CHAR_BIT] |= 0200 >> i%CHAR_BIT;
   }
-  ECL_STACK_POP_N_UNSAFE(env, dimcount);
+  ecl_vms_drop(env, dimcount);
   @(return x);
 }
 
@@ -1277,8 +1277,8 @@ patch_sharp(const cl_env_ptr the_env, cl_object x)
   } else {
     cl_object table = 
       cl__make_hash_table(@'eq', ecl_make_fixnum(20), /* size */
-                          cl_core.rehash_size,
-                          cl_core.rehash_threshold);
+                          ecl_ct_default_rehash_size,
+                          ecl_ct_default_rehash_threshold);
     do {
       cl_object pair = ECL_CONS_CAR(pairs);
       _ecl_sethash(pair, table, ECL_CONS_CDR(pair));
@@ -1718,7 +1718,7 @@ do_read_delimited_list(int d, cl_object in, bool proper_list)
       @(return ECL_CODE_CHAR(c));
     }
   } else if (f == ECL_LISTEN_NO_CHAR) {
-    @(return @'nil');
+    @(return ECL_NIL);
   }
   /* We reach here if there was an EOF */
  END_OF_FILE:
@@ -1859,8 +1859,8 @@ ecl_readtable_set(cl_object readtable, int c, enum ecl_chattrib cat,
     cl_object hash = readtable->readtable.hash;
     if (Null(hash)) {
       hash = cl__make_hash_table(@'eql', ecl_make_fixnum(128),
-                                 cl_core.rehash_size,
-                                 cl_core.rehash_threshold);
+                                 ecl_ct_default_rehash_size,
+                                 ecl_ct_default_rehash_threshold);
       readtable->readtable.hash = hash;
     }
     _ecl_sethash(ECL_CODE_CHAR(c), hash,
@@ -1937,8 +1937,8 @@ ecl_invalid_character_p(int c)
   c = ecl_char_code(chr);
   cat = Null(non_terminating_p)? cat_terminating : cat_non_terminating;
   table = cl__make_hash_table(@'eql', ecl_make_fixnum(128),
-                              cl_core.rehash_size,
-                              cl_core.rehash_threshold);
+                              ecl_ct_default_rehash_size,
+                              ecl_ct_default_rehash_threshold);
   ecl_readtable_set(readtable, c, cat, table);
   @(return ECL_T);
   @)

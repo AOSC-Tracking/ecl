@@ -24,69 +24,12 @@
 #include <ecl/internal.h>
 #include <ecl/ecl-inl.h>
 
-static cl_object
-cl_symbol_or_object(cl_object x)
-{
-  if (ECL_FIXNUMP(x))
-    return (cl_object)(cl_symbols + ecl_fixnum(x));
-  return x;
-}
-
-void
-_ecl_unexpected_return()
-{
-  ecl_internal_error(
-                     "*** \n"
-                     "*** A call to ERROR returned without handling the error.\n"
-                     "*** This should have never happened and is usually a signal\n"
-                     "*** that the debugger or the universal error handler were\n"
-                     "*** improperly coded or altered. Please contact the maintainers\n"
-                     "***\n");
-}
-
-void
-ecl_internal_error(const char *s)
-{
-  int saved_errno = errno;
-  fprintf(stderr, "\nInternal or unrecoverable error in:\n%s\n", s);
-  if (saved_errno) {
-    fprintf(stderr, "  [%d: %s]\n", saved_errno, strerror(saved_errno));
-  }
-  fflush(stderr);
-  _ecl_dump_c_backtrace();
-#ifdef SIGIOT
-  signal(SIGIOT, SIG_DFL); /* avoid getting into a loop with abort */
-#endif
-  abort();
-}
-
-#ifdef ECL_THREADS
-void
-ecl_thread_internal_error(const char *s)
-{
-  int saved_errno = errno;
-  fprintf(stderr, "\nInternal thread error in:\n%s\n", s);
-  if (saved_errno) {
-    fprintf(stderr, "  [%d: %s]\n", saved_errno, strerror(saved_errno));
-  }
-  _ecl_dump_c_backtrace();
-  fprintf(stderr,
-          "\nDid you forget to call `ecl_import_current_thread'?\n"
-          "Exitting thread.\n");
-  fflush(stderr);
-  ecl_thread_exit();
-}
-#endif
-
 void
 ecl_unrecoverable_error(cl_env_ptr the_env, const char *message)
 {
-  /*
-   * Right now we have no means of specifying a jump point
-   * for really bad events. We just jump to the outermost
-   * frame, which is equivalent to quitting, and wait for
-   * someone to intercept this jump.
-   */
+  /* Right now we have no means of specifying a jump point for really bad
+   * events. We just jump to the outermost frame, which is equivalent to
+   * quitting, and wait for someone to intercept this jump. */
   ecl_frame_ptr destination;
   cl_object tag;
 
@@ -104,28 +47,117 @@ ecl_unrecoverable_error(cl_env_ptr the_env, const char *message)
       ecl_unwind(the_env, destination);
     }
   }
-  if (the_env->frs_org <= the_env->frs_top) {
-    destination = ecl_process_env()->frs_org;
+  if (the_env->frs_stack.org <= the_env->frs_stack.top) {
+    destination = ecl_process_env()->frs_stack.org;
     ecl_unwind(the_env, destination);
   } else {
     ecl_internal_error("\n;;;\n;;; No frame to jump to\n;;; Aborting ECL\n;;;");
   }
 }
 
-void
-ecl_miscompilation_error()
+/* -- Integration with low-level exceptions */
+cl_object
+ecl_exception_handler(cl_object o)
 {
-  ecl_internal_error(
-                     "***\n"
-                     "*** Encountered a code path that should have never been taken.\n"
-                     "*** This likely indicates a bug in the ECL compiler. Please contact\n"
-                     "*** the maintainers.\n"
-                     "***\n");
+  if (ECL_EXCEPTIONP(o)) {
+    cl_object arg1 = o->exception.arg1;
+    cl_object arg2 = o->exception.arg2;
+    cl_object hand = @'si::universal-error-handler';
+    switch (o->exception.ex_type) {
+    /* General conditions */
+    case ECL_EX_FERROR:
+      ecl_enable_interrupts();
+      return _ecl_funcall4(hand, ECL_NIL, arg1, arg2);
+    case ECL_EX_CERROR:
+      ecl_enable_interrupts();
+      return _ecl_funcall4(hand, ECL_T, arg1, arg2);
+    /* Stack conditions */
+    case ECL_EX_CS_OVR:
+      CEstack_overflow(@'ext::c-stack', arg1, arg2);
+      break;
+    case ECL_EX_FRS_OVR:
+      CEstack_overflow(@'ext::frame-stack', arg1, arg2);
+      break;
+    case ECL_EX_BDS_OVR:
+      CEstack_overflow(@'ext::binding-stack', arg1, arg2);
+      break;
+    /* KLUDGE ByteVM-specific conditions */
+    case ECL_EX_VM_BADARG_EXCD:
+      FEprogram_error("Too many arguments passed to function ~A~&"
+                      "Argument list: ~S",
+                      2, arg1, cl_apply(2, @'list', arg2));
+      break;
+    case ECL_EX_VM_BADARG_UNKK:
+      FEprogram_error("Unknown keyword argument passed to function ~A.~&"
+                      "Argument list: ~S",
+                      2, arg1, cl_apply(2, @'list', arg2));
+      break;
+    case ECL_EX_VM_BADARG_ODDK:
+      FEprogram_error("Odd number of keyword arguments passed to function ~A.~&"
+                      "Argument list: ~S",
+                      2, arg1, cl_apply(2, @'list', arg2));
+      break;
+    case ECL_EX_VM_BADARG_NTH_VAL:
+      FEerror("Wrong index passed to NTH-VAL", 0);
+      break;
+    case ECL_EX_VM_BADARG_ENDP:
+      FEwrong_type_only_arg(@[endp], arg1, @[list]);
+      break;
+    case ECL_EX_VM_BADARG_CAR:
+      FEwrong_type_only_arg(@[car], arg1, @[list]);
+      break;
+    case ECL_EX_VM_BADARG_CDR:
+      FEwrong_type_only_arg(@[cdr], arg1, @[list]);
+      break;
+    case ECL_EX_VM_BADARG_PROGV:
+      FEerror("Wrong arguments to special form PROGV. Either~%"
+              "~A~%or~%~A~%are not proper lists",
+              2, arg1, arg2);
+      break;
+    /* Variable conditions */
+    case ECL_EX_V_CSETQ:
+      FEassignment_to_constant(arg1);
+      break;
+    case ECL_EX_V_CBIND:
+      FEbinding_a_constant(arg1);
+      break;
+    case ECL_EX_V_UNBND:
+      FEunbound_variable(arg1);
+      break;
+    case ECL_EX_V_BNAME:
+      FEunbound_variable(arg1);
+      break;
+    /* Function conditions */
+    case ECL_EX_F_NARGS:
+      FEwrong_num_arguments(arg1);
+      break;
+    case ECL_EX_F_UNDEF:
+      FEundefined_function(arg1);
+      break;
+    case ECL_EX_F_INVAL:
+      FEinvalid_function(arg1);
+      break;
+    case ECL_EX_S_FMISS:
+      FEcontrol_error("UNWIND: frame ~s not found.", 1, arg1);
+      break;
+    default:
+      ecl_internal_error("Unknown exception type.");
+    }
+  }
+  return ECL_NIL;
 }
 
 /*****************************************************************************/
 /*              Support for Lisp Error Handler                               */
 /*****************************************************************************/
+
+static cl_object
+cl_symbol_or_object(cl_object x)
+{
+  if (ECL_FIXNUMP(x))
+    return (cl_object)(cl_symbols + ecl_fixnum(x));
+  return x;
+}
 
 void
 FEerror(const char *s, int narg, ...)
@@ -161,6 +193,24 @@ CEerror(cl_object c, const char *err, int narg, ...)
 /***********************
  * Conditions signaler *
  ***********************/
+
+void
+CEstack_overflow(cl_object type, cl_object limit, cl_object resume)
+{
+  cl_env_ptr the_env = ecl_process_env();
+  cl_index the_size;
+  if (!Null(resume)) resume = @"Extend stack size";
+  ECL_UNWIND_PROTECT_BEGIN(the_env) {
+    cl_cerror(6, resume, @'ext::stack-overflow', @':type', type, @':size', limit);
+  } ECL_UNWIND_PROTECT_EXIT {
+    /* reset the margin */
+    si_set_limit(type, limit);
+  } ECL_UNWIND_PROTECT_END;
+  /* resize the stack */
+  the_size = ecl_to_size(limit);
+  the_size = the_size + the_size/2;
+  si_set_limit(type, ecl_make_fixnum(the_size));
+}
 
 void
 FEprogram_error(const char *s, int narg, ...)
@@ -287,7 +337,7 @@ FEwrong_type_only_arg(cl_object function, cl_object value, cl_object type)
   struct ecl_ihs_frame tmp_ihs;
   function = cl_symbol_or_object(function);
   type = cl_symbol_or_object(type);
-  if (!Null(function) && env->ihs_top && env->ihs_top->function != function) {
+  if (!Null(function) && env->ihs_stack.top && env->ihs_stack.top->function != function) {
     ecl_ihs_push(env,&tmp_ihs,function,ECL_NIL);
   }        
   si_signal_simple_error(8,
@@ -311,7 +361,7 @@ FEwrong_type_nth_arg(cl_object function, cl_narg narg, cl_object value, cl_objec
   struct ecl_ihs_frame tmp_ihs;
   function = cl_symbol_or_object(function);
   type = cl_symbol_or_object(type);
-  if (!Null(function) && env->ihs_top && env->ihs_top->function != function) {
+  if (!Null(function) && env->ihs_stack.top && env->ihs_stack.top->function != function) {
     ecl_ihs_push(env,&tmp_ihs,function,ECL_NIL);
   }        
   si_signal_simple_error(8,
@@ -337,7 +387,7 @@ FEwrong_type_key_arg(cl_object function, cl_object key, cl_object value, cl_obje
   function = cl_symbol_or_object(function);
   type = cl_symbol_or_object(type);
   key = cl_symbol_or_object(key);
-  if (!Null(function) && env->ihs_top && env->ihs_top->function != function) {
+  if (!Null(function) && env->ihs_stack.top && env->ihs_stack.top->function != function) {
     ecl_ihs_push(env,&tmp_ihs,function,ECL_NIL);
   }        
   si_signal_simple_error(8,
@@ -368,7 +418,7 @@ FEwrong_index(cl_object function, cl_object a, int which, cl_object ndx,
   cl_env_ptr env = ecl_process_env();
   struct ecl_ihs_frame tmp_ihs;
   function = cl_symbol_or_object(function);
-  if (!Null(function) && env->ihs_top && env->ihs_top->function != function) {
+  if (!Null(function) && env->ihs_stack.top && env->ihs_stack.top->function != function) {
     ecl_ihs_push(env,&tmp_ihs,function,ECL_NIL);
   }        
   cl_error(9,
@@ -506,8 +556,7 @@ universal_error_handler(cl_object continue_string, cl_object datum,
     ecl_bds_bind(the_env, @'*print-length*', ecl_make_fixnum(8));
     ecl_bds_bind(the_env, @'*print-circle*', ECL_NIL);
     ecl_bds_bind(the_env, @'*print-base*', ecl_make_fixnum(10));
-    writestr_stream("\n;;; Unhandled lisp initialization error",
-                    stream);
+    writestr_stream("\n;;; Unhandled lisp initialization error", stream);
     writestr_stream("\n;;; Message:\n", stream);
     si_write_ugly_object(datum, stream);
     writestr_stream("\n;;; Arguments:\n", stream);
@@ -601,17 +650,9 @@ FEwin32_error(const char *msg, int narg, ...)
                    cl_grab_rest_args(args)));
 } @)
 
-@(defun si::serror (cformat eformat &rest args)
-@ {
-  ecl_enable_interrupts();
-  @(return funcall(4, @'si::stack-error-handler', cformat, eformat,
-                   cl_grab_rest_args(args)));
-} @)
-
 void
 init_error(void)
 {
   ecl_def_c_function(@'si::universal-error-handler',
-                     (cl_objectfn_fixed)universal_error_handler,
-                     3);
+                     (cl_objectfn_fixed)universal_error_handler, 3);
 }

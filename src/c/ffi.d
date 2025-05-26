@@ -13,6 +13,7 @@
 #include <string.h>
 #define ECL_INCLUDE_FFI_H
 #include <ecl/ecl.h>
+#include <ecl/ecl-inl.h>
 #include <ecl/internal.h>
 
 static const cl_object ecl_aet_to_ffi_table[ecl_aet_bc+1] = {
@@ -904,7 +905,7 @@ prepare_cif(cl_env_ptr the_env, ffi_cif *cif, cl_object return_type,
         /* Push the newly allocated object onto the stack so that it
          * is reachable by the garbage collector */
         if (ECL_CONS_CAR(args) != object) {
-          ECL_STACK_PUSH(the_env, object);
+          ecl_vms_push(the_env, object);
         }
       }
       args = ECL_CONS_CDR(args);
@@ -937,12 +938,12 @@ prepare_cif(cl_env_ptr the_env, ffi_cif *cif, cl_object return_type,
   volatile cl_index sp;
   ffi_cif cif;
 @ {
-  sp = ECL_STACK_INDEX(the_env);
+  sp = ecl_vms_index(the_env);
   prepare_cif(the_env, &cif, return_type, arg_types, args, cc_type, NULL);
   ffi_call(&cif, cfun, the_env->ffi_values, (void **)the_env->ffi_values_ptrs);
   object = ecl_foreign_data_ref_elt(the_env->ffi_values,
                                     ecl_foreign_type_code(return_type));
-  ECL_STACK_SET_INDEX(the_env, sp);
+  ecl_vms_unwind(the_env, sp);
   if (object != ECL_NIL) {
     @(return object);
   } else {
@@ -1019,3 +1020,32 @@ si_free_ffi_closure(cl_object closure)
     @(return closure_object);
 } @)
 #endif /* HAVE_LIBFFI */
+
+/* -- Module definition ------------------------------------------------------ */
+static cl_object
+init_env_ffi(cl_env_ptr the_env)
+{
+#ifdef HAVE_LIBFFI
+  the_env->ffi_args_limit = 0;
+  the_env->ffi_types = 0;
+  the_env->ffi_values = 0;
+  the_env->ffi_values_ptrs = 0;
+#endif
+  return ECL_NIL;
+}
+
+ecl_def_ct_base_string(str_ffi, "FFI", 3, static, const);
+
+static struct ecl_module module_ffi = {
+  .name = str_ffi,
+  .create = ecl_module_no_op,
+  .enable = ecl_module_no_op,
+  .init_env = init_env_ffi,
+  .init_cpu = ecl_module_no_op_cpu,
+  .free_cpu = ecl_module_no_op_cpu,
+  .free_env = ecl_module_no_op_env,
+  .disable = ecl_module_no_op,
+  .destroy = ecl_module_no_op
+};
+
+cl_object ecl_module_ffi = (cl_object)&module_ffi;

@@ -12,29 +12,10 @@
  *
  */
 
-/******************************** IMPORTS *****************************/
+/* -- Imports ------------------------------------------------------- */
 
 #include <ecl/ecl.h>
 #include <limits.h>
-#if defined(ECL_MS_WINDOWS_HOST)
-# include <windows.h>
-# include <shellapi.h>
-# define MAXPATHLEN 512
-#endif
-#ifndef MAXPATHLEN
-# ifdef PATH_MAX
-#   define MAXPATHLEN PATH_MAX
-# else
-#   define NO_PATH_MAX
-#   include <unistd.h>
-# endif
-#endif
-#ifdef ECL_USE_MPROTECT
-# include <sys/mman.h>
-# ifndef MAP_FAILED
-#  define MAP_FAILED -1
-# endif
-#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,254 +23,14 @@
 #include <ecl/internal.h>
 #include <ecl/ecl-inl.h>
 
-
 #include "ecl_features.h"
 #include "iso_latin_names.h"
 
-/******************************* EXPORTS ******************************/
+/* -- Global Initialization ----------------------------------------- */
 
 const char *ecl_self;
-static struct cl_env_struct first_env;
-
-/************************ GLOBAL INITIALIZATION ***********************/
-
-
-/* HEAP */
-
-#if ECL_FIXNUM_BITS <= 32
-/* 1GB */
-#define HEAP_SIZE_DEFAULT 1073741824L
-#else
-/* 4GB */
-#define HEAP_SIZE_DEFAULT 4294967296L
-#endif
-
-
 static int ARGC;
 static char **ARGV;
-/* INV: see ecl_option enum in external.h */
-cl_fixnum ecl_option_values[ECL_OPT_LIMIT+1] = {
-#ifdef GBC_BOEHM_GENGC
-  1,              /* ECL_OPT_INCREMENTAL_GC */
-#else
-  0,              /* ECL_OPT_INCREMENTAL_GC */
-#endif
-  1,              /* ECL_OPT_TRAP_SIGSEGV */
-  1,              /* ECL_OPT_TRAP_SIGFPE */
-  1,              /* ECL_OPT_TRAP_SIGINT */
-  1,              /* ECL_OPT_TRAP_SIGILL */
-  1,              /* ECL_OPT_TRAP_SIGBUS */
-  1,              /* ECL_OPT_TRAP_SIGPIPE */
-  1,              /* ECL_OPT_TRAP_INTERRUPT_SIGNAL */
-#if defined(ECL_THREADS) && defined(HAVE_SIGPROCMASK)
-  1,              /* ECL_OPT_SIGNAL_HANDLING_THREAD */
-#else
-  0,              /* ECL_OPT_SIGNAL_HANDLING_THREAD */
-#endif
-  16,             /* ECL_OPT_SIGNAL_QUEUE_SIZE */
-  0,              /* ECL_OPT_BOOTED */
-  8192,           /* ECL_OPT_BIND_STACK_SIZE */
-  1024,           /* ECL_OPT_BIND_STACK_SAFETY_AREA */
-  2048,           /* ECL_OPT_FRAME_STACK_SIZE */
-  128,            /* ECL_OPT_FRAME_STACK_SAFETY_AREA */
-  32768,          /* ECL_OPT_LISP_STACK_SIZE */
-  128,            /* ECL_OPT_LISP_STACK_SAFETY_AREA */
-  ECL_DEFAULT_C_STACK_SIZE, /* ECL_OPT_C_STACK_SIZE */
-  4*sizeof(cl_index)*1024, /* ECL_OPT_C_STACK_SAFETY_AREA */
-  HEAP_SIZE_DEFAULT, /* ECL_OPT_HEAP_SIZE */
-  1024*1024,      /* ECL_OPT_HEAP_SAFETY_AREA */
-  0,              /* ECL_OPT_THREAD_INTERRUPT_SIGNAL */
-  1,              /* ECL_OPT_SET_GMP_MEMORY_FUNCTIONS */
-  1,              /* ECL_OPT_USE_SETMODE_ON_FILES */
-  0};
-
-#if !defined(GBC_BOEHM)
-static char stdin_buf[BUFSIZ];
-static char stdout_buf[BUFSIZ];
-#endif
-
-cl_fixnum
-ecl_get_option(int option)
-{
-  if (option >= ECL_OPT_LIMIT || option < 0) {
-    FEerror("Invalid boot option ~D", 1, ecl_make_fixnum(option));
-  }
-  return ecl_option_values[option];
-}
-
-void
-ecl_set_option(int option, cl_fixnum value)
-{
-  if (option > ECL_OPT_LIMIT || option < 0) {
-    FEerror("Invalid boot option ~D", 1, ecl_make_fixnum(option));
-  } else {
-    if (option < ECL_OPT_BOOTED &&
-        ecl_option_values[ECL_OPT_BOOTED]) {
-      FEerror("Cannot change option ~D while ECL is running",
-              1, ecl_make_fixnum(option));
-    } 
-    ecl_option_values[option] = value;
-  }
-}
-
-static void
-init_env_mp(cl_env_ptr env)
-{
-#if defined(ECL_THREADS)
-  env->cleanup = 0;
-#else
-  env->own_process = ECL_NIL;
-#endif
-}
-
-static void
-init_env_int(cl_env_ptr env)
-{
-  env->interrupt_struct = ecl_alloc(sizeof(*env->interrupt_struct));
-  env->interrupt_struct->pending_interrupt = ECL_NIL;
-#ifdef ECL_THREADS
-  ecl_mutex_init(&env->interrupt_struct->signal_queue_lock, FALSE);
-#endif
-  {
-    int size = ecl_option_values[ECL_OPT_SIGNAL_QUEUE_SIZE];
-    env->interrupt_struct->signal_queue = cl_make_list(1, ecl_make_fixnum(size));
-  }
-  env->fault_address = env;
-  env->trap_fpe_bits = 0;
-}
-
-static void
-init_env_ffi(cl_env_ptr env)
-{
-#ifdef HAVE_LIBFFI
-  env->ffi_args_limit = 0;
-  env->ffi_types = 0;
-  env->ffi_values = 0;
-  env->ffi_values_ptrs = 0;
-#endif
-}
-
-static void
-init_env_aux(cl_env_ptr env)
-{
-  /* Reader */
-  env->string_pool = ECL_NIL;
-  env->packages_to_be_created = ECL_NIL;
-  env->packages_to_be_created_p = ECL_NIL;
-  /* Format (written in C) */
-#if !defined(ECL_CMU_FORMAT)
-  env->fmt_aux_stream = ecl_make_string_output_stream(64, 1);
-#endif
-  /* Bignum arithmetic */
-  ecl_init_bignum_registers(env);
-  /* Bytecodes compiler environment */
-  env->c_env = NULL;
-  /* CLOS caches */
-  env->method_cache = ecl_make_cache(64, 4096);
-  env->slot_cache = ecl_make_cache(3, 4096);
-}
-
-void
-ecl_init_first_env(cl_env_ptr env)
-{
-#ifdef ECL_THREADS
-  init_threads();
-#endif
-#ifdef ECL_THREADS
-  env->bindings_array = si_make_vector(ECL_T, ecl_make_fixnum(1024),
-                                       ECL_NIL, ECL_NIL, ECL_NIL, ECL_NIL);
-  si_fill_array_with_elt(env->bindings_array, ECL_NO_TL_BINDING, ecl_make_fixnum(0), ECL_NIL);
-  env->thread_local_bindings_size = env->bindings_array->vector.dim;
-  env->thread_local_bindings = env->bindings_array->vector.self.t;
-#endif
-  init_env_mp(env);
-  init_env_int(env);
-  init_env_aux(env);
-  init_env_ffi(env);
-  init_stacks(env);
-}
-
-void
-ecl_init_env(cl_env_ptr env)
-{
-  init_env_mp(env);
-  init_env_int(env);
-  init_env_aux(env);
-  init_env_ffi(env);
-  init_stacks(env);
-}
-
-void
-_ecl_dealloc_env(cl_env_ptr env)
-{
-  /* Environment cleanup. This is required becauyse the environment is allocated
-   * using mmap or some other method. We could do more cleaning here.*/
-#ifdef ECL_THREADS
-  ecl_mutex_destroy(&env->interrupt_struct->signal_queue_lock);
-#endif
-#if defined(ECL_USE_MPROTECT)
-  if (munmap(env, sizeof(*env)))
-    ecl_internal_error("Unable to deallocate environment structure.");
-#elif defined(ECL_USE_GUARD_PAGE)
-  if (!VirtualFree(env, 0, MEM_RELEASE))
-    ecl_internal_error("Unable to deallocate environment structure.");
-#else
-  ecl_free_unsafe(env);
-#endif
-}
-
-cl_env_ptr
-_ecl_alloc_env(cl_env_ptr parent)
-{
-  /*
-   * Allocates the lisp environment for a thread. Depending on which
-   * mechanism we use for detecting delayed signals, we may allocate
-   * the environment using mmap or the garbage collector.
-   *
-   * Note that at this point we are not allocating any other memory
-   * which is stored via a pointer in the environment. If we would do
-   * that, an unlucky interrupt by the gc before the allocated
-   * environment is registered in cl_core.processes could lead to
-   * memory being freed because the gc is not aware of the pointer to
-   * the allocated memory in the environment.
-   */
-  cl_env_ptr output;
-#if defined(ECL_USE_MPROTECT)
-  output = (cl_env_ptr) mmap(0, sizeof(*output), PROT_READ | PROT_WRITE,
-                             MAP_ANON | MAP_PRIVATE, -1, 0);
-  if (output == MAP_FAILED)
-    ecl_internal_error("Unable to allocate environment structure.");
-#else
-# if defined(ECL_USE_GUARD_PAGE)
-  output = VirtualAlloc(0, sizeof(*output), MEM_COMMIT, PAGE_READWRITE);
-  if (output == NULL)
-    ecl_internal_error("Unable to allocate environment structure.");
-# else
-  output = ecl_malloc(sizeof(*output));
-  if (output == NULL)
-    ecl_internal_error("Unable to allocate environment structure.");
-# endif
-#endif
-  {
-    size_t bytes = cl_core.default_sigmask_bytes;
-    if (bytes == 0) {
-      output->default_sigmask = 0;
-    } else if (parent) {
-      output->default_sigmask = ecl_alloc_atomic(bytes);
-      memcpy(output->default_sigmask, parent->default_sigmask, bytes);
-    } else {
-      output->default_sigmask = cl_core.default_sigmask;
-    }
-  }
-  output->method_cache = output->slot_cache = NULL;
-  output->interrupt_struct = NULL;
-  /*
-   * An uninitialized environment _always_ disables interrupts. They
-   * are activated later on by the thread entry point or init_unixint().
-   */
-  output->disable_interrupts = 1;
-  return output;
-}
 
 void
 cl_shutdown(void)
@@ -310,11 +51,9 @@ cl_shutdown(void)
     ecl_tcp_close_all();
 #endif
   }
-  ecl_set_option(ECL_OPT_BOOTED, -1);
+  ecl_halt();
 }
 
-ecl_def_ct_single_float(default_rehash_size,1.5f,static,const);
-ecl_def_ct_single_float(default_rehash_threshold,0.75f,static,const);
 ecl_def_ct_base_string(str_common_lisp,"COMMON-LISP",11,static,const);
 ecl_def_ct_base_string(str_common_lisp_user,"COMMON-LISP-USER",16,static,const);
 ecl_def_ct_base_string(str_cl,"CL",2,static,const);
@@ -337,7 +76,6 @@ ecl_def_ct_base_string(str_gray,"GRAY",4,static,const);
 #endif
 ecl_def_ct_base_string(str_star_dot_star,"*.*",3,static,const);
 ecl_def_ct_base_string(str_rel_star_dot_star,"./*.*",5,static,const);
-ecl_def_ct_base_string(str_empty,"",0,static,const);
 ecl_def_ct_base_string(str_G,"G",1,static,const);
 ecl_def_ct_base_string(str_T,"T",1,static,const);
 #ifdef ENABLE_DLOPEN
@@ -352,22 +90,6 @@ ecl_def_ct_base_string(str_lsp,"lsp",3,static,const);
 ecl_def_ct_base_string(str_LSP,"LSP",3,static,const);
 ecl_def_ct_base_string(str_lisp,"lisp",4,static,const);
 ecl_def_ct_base_string(str_NIL,"NIL",3,static,const);
-ecl_def_ct_base_string(str_slash,"/",1,static,const);
-
-ecl_def_ct_single_float(flt_zero,0,static,const);
-ecl_def_ct_single_float(flt_zero_neg,-0.0,static,const);
-ecl_def_ct_double_float(dbl_zero,0,static,const);
-ecl_def_ct_double_float(dbl_zero_neg,-0.0,static,const);
-ecl_def_ct_long_float(ldbl_zero,0,static,const);
-ecl_def_ct_long_float(ldbl_zero_neg,-0.0l,static,const);
-ecl_def_ct_ratio(plus_half,ecl_make_fixnum(1),ecl_make_fixnum(2),static,const);
-ecl_def_ct_ratio(minus_half,ecl_make_fixnum(-1),ecl_make_fixnum(2),static,const);
-ecl_def_ct_single_float(flt_one,1,static,const);
-ecl_def_ct_single_float(flt_one_neg,-1,static,const);
-ecl_def_ct_single_float(flt_two,2,static,const);
-ecl_def_ct_complex(flt_imag_unit,&flt_zero_data,&flt_one_data,static,const);
-ecl_def_ct_complex(flt_imag_unit_neg,&flt_zero_data,&flt_one_neg_data,static,const);
-ecl_def_ct_complex(flt_imag_two,&flt_zero_data,&flt_two_data,static,const);
 
 struct cl_core_struct cl_core = {
   .packages = ECL_NIL,
@@ -384,9 +106,6 @@ struct cl_core_struct cl_core = {
   .c_package = ECL_NIL,
   .ffi_package = ECL_NIL,
 
-  .pathname_translations = ECL_NIL,
-  .library_pathname = ECL_NIL,
-
   .terminal_io = ECL_NIL,
   .null_stream = ECL_NIL,
   .standard_input = ECL_NIL,
@@ -396,61 +115,13 @@ struct cl_core_struct cl_core = {
   .dispatch_reader = ECL_NIL,
 
   .char_names = ECL_NIL,
-  .null_string = (cl_object)&str_empty_data,
 
-  .plus_half = (cl_object)&plus_half_data,
-  .minus_half = (cl_object)&minus_half_data,
-  .imag_unit = (cl_object)&flt_imag_unit_data,
-  .minus_imag_unit = (cl_object)&flt_imag_unit_neg_data,
-  .imag_two = (cl_object)&flt_imag_two_data,
-  .singlefloat_zero = (cl_object)&flt_zero_data,
-  .doublefloat_zero = (cl_object)&dbl_zero_data,
-  .singlefloat_minus_zero = (cl_object)&flt_zero_neg_data,
-  .doublefloat_minus_zero = (cl_object)&dbl_zero_neg_data,
-  .longfloat_zero = (cl_object)&ldbl_zero_data,
-  .longfloat_minus_zero = (cl_object)&ldbl_zero_neg_data,
-
-  .gensym_prefix = (cl_object)&str_G_data,
-  .gentemp_prefix = (cl_object)&str_T_data,
+  .gensym_prefix = ECL_NIL,
+  .gentemp_prefix = ECL_NIL,
   .gentemp_counter = ecl_make_fixnum(0),
 
-  .Jan1st1970UT = ECL_NIL,
-
   .system_properties = ECL_NIL,
-
-  .first_env = &first_env,
-#ifdef ECL_THREADS
-  .processes = ECL_NIL,
-#endif
-  /* LIBRARIES is an adjustable vector of objects. It behaves as
-     a vector of weak pointers thanks to the magic in
-     gbc.d/alloc_2.d */
-  .libraries = ECL_NIL,
-
-  .max_heap_size = 0,
-  .bytes_consed = ECL_NIL,
-  .gc_counter = ECL_NIL,
-  .gc_stats = 0,
-  .path_max = 0,
-#ifdef GBC_BOEHM
-  .safety_region = NULL,
-#endif
-
-  .default_sigmask = NULL,
-  .default_sigmask_bytes = 0,
-
-#ifdef ECL_THREADS
-  .last_var_index = 0,
-  .reused_indices = ECL_NIL,
-#endif
-  .slash = (cl_object)&str_slash_data,
-
   .compiler_dispatch = ECL_NIL,
-
-  .rehash_size = (cl_object)&default_rehash_size_data,
-  .rehash_threshold = (cl_object)&default_rehash_threshold_data,
-
-  .known_signals = ECL_NIL
 };
 
 #if !defined(ECL_MS_WINDOWS_HOST)
@@ -475,6 +146,42 @@ maybe_fix_console_stream(cl_object stream)
 }
 #endif
 
+static void
+init_early_symbol(cl_object symbol, cl_object package) {
+  symbol->symbol.undef_entry = ecl_undefined_function_entry;
+  ECL_FMAKUNBOUND(symbol);
+  cl_import2(symbol, package);
+  cl_export2(symbol, package);
+}
+
+static void
+init_ecl_symbols()
+{
+  init_early_symbol(ECL_SIGNAL_HANDLERS, cl_core.system_package);
+  init_early_symbol(ECL_RESTART_CLUSTERS, cl_core.system_package);
+  init_early_symbol(ECL_INTERRUPTS_ENABLED, cl_core.system_package);
+  init_early_symbol(ECL_T, cl_core.lisp_package);
+  init_early_symbol(ECL_UNBOUND, cl_core.system_package);
+
+  /* SYSTEM:UNBOUND has an associated function si_unbound that returns it. */
+  ECL_SYM_FUN(ECL_UNBOUND)
+    = ecl_make_cfun((cl_objectfn_fixed)si_unbound, ECL_UNBOUND, NULL, 0);
+
+  /* Initialize the :ALLOW-OTHER-KEYS symbol (it is not part of cl_symbols). */
+  {
+    cl_object p = cl_core.keyword_package;
+    cl_object s = ECL_ALLOW_OTHER_KEYS;
+    cl_object n = s->symbol.name;
+    ECL_SET(s, OBJNULL);
+    ECL_FMAKUNBOUND(s);
+    s->symbol.hpack = p;
+    s->symbol.undef_entry = ecl_undefined_function_entry;
+    ecl_symbol_type_set(s, ecl_symbol_type(s) | ecl_stp_constant);
+    ECL_SET(s, s);
+    p->pack.external = _ecl_sethash(n, p->pack.external, s);
+  }
+}
+
 int
 cl_boot(int argc, char **argv)
 {
@@ -483,40 +190,34 @@ cl_boot(int argc, char **argv)
   int i;
   cl_env_ptr env;
 
-  i = ecl_option_values[ECL_OPT_BOOTED];
-  if (i) {
-    if (i < 0) {
-      /* We have called cl_shutdown and want to use ECL again. */
-      ecl_set_option(ECL_OPT_BOOTED, 1);
-    }
-    return 1;
-  }
-
-  /*ecl_set_option(ECL_OPT_SIGNAL_HANDLING_THREAD, 0);*/
-
-#if !defined(GBC_BOEHM)
-  setbuf(stdin,  stdin_buf);
-  setbuf(stdout, stdout_buf);
-#endif
-  init_process();
+  i = ecl_boot();
+  if (i==1) return 1;
 
   ARGC = argc;
   ARGV = argv;
   ecl_self = argv[0];
 
-  init_unixint(0);
-  init_alloc(0);
-  init_big();
+  ecl_add_module(ecl_module_process);
+  ecl_add_module(ecl_module_stacks);
+  ecl_add_module(ecl_module_gc);
+  ecl_add_module(ecl_module_unixint);
+#ifdef ECL_THREADS
+  ecl_add_module(ecl_module_thread);
+#endif
+  ecl_add_module(ecl_module_bignum);
+  ecl_add_module(ecl_module_ffi);
+  ecl_add_module(ecl_module_aux);
 
   /*
    * Initialize the per-thread data.
    * This cannot come later, because we need to be able to bind
-   * ext::*interrupts-enabled* while creating packages.
+   * ECL_INTERRUPTS_ENABLED while creating packages.
    */
 
-  env = cl_core.first_env;
-  ecl_init_first_env(env);
-  ecl_cs_set_org(env);
+  env = ecl_core.first_env;
+
+  /* We need to enable GC because a lot of stuff is to be created */
+  ecl_module_gc->module.enable();
 
   /*
    * 1) Initialize symbols and packages
@@ -538,27 +239,8 @@ cl_boot(int argc, char **argv)
 #endif
   cl_num_symbols_in_core=1;
 
-  ECL_T->symbol.t = (short)t_symbol;
-  ECL_T->symbol.value = ECL_T;
-  ECL_T->symbol.name = str_T;
-  ECL_T->symbol.cname = ECL_NIL;
-  ECL_FMAKUNBOUND(ECL_T);
-  ECL_T->symbol.sfdef = ECL_NIL;
-  ECL_T->symbol.macfun = ECL_NIL;
-  ECL_T->symbol.plist = ECL_NIL;
-  ECL_T->symbol.hpack = ECL_NIL;
-  ECL_T->symbol.stype = ecl_stp_constant;
-  ECL_T->symbol.undef_entry = ecl_undefined_function_entry;
-#ifdef ECL_THREADS
-  ECL_T->symbol.binding = ECL_MISSING_SPECIAL_BINDING;
-#endif
-  cl_num_symbols_in_core=2;
-
-#ifdef NO_PATH_MAX
-  cl_core.path_max = sysconf(_PC_PATH_MAX);
-#else
-  cl_core.path_max = MAXPATHLEN;
-#endif
+  cl_core.gensym_prefix = (cl_object)&str_G_data;
+  cl_core.gentemp_prefix = (cl_object)&str_T_data;
 
   cl_core.lisp_package =
     ecl_make_package(str_common_lisp,
@@ -616,18 +298,16 @@ cl_boot(int argc, char **argv)
   cl_import2(ECL_NIL, cl_core.lisp_package);
   cl_export2(ECL_NIL, cl_core.lisp_package);
 
-  ECL_T->symbol.hpack = cl_core.lisp_package;
-  cl_import2(ECL_T, cl_core.lisp_package);
-  cl_export2(ECL_T, cl_core.lisp_package);
-
   /* At exit, clean up */
   atexit(cl_shutdown);
 
-  /* These must come _after_ the packages and NIL/T have been created */
+  /* These must come _after_ the packages have been created */
+  init_ecl_symbols();
   init_all_symbols();
 
-  /* We need to enable GC because a lot of stuff is to be created */
-  init_alloc(1);
+  /* Set the default exception handler that coerces exceptions to conditions
+     that are understood by the condition system. */
+  ECL_SET(ECL_SIGNAL_HANDLERS, ecl_list1(ECL_SYM_FUN(@'si::exception-handler')));
 
   /*
    * Set *default-pathname-defaults* to a temporary fake value. We
@@ -649,8 +329,8 @@ cl_boot(int argc, char **argv)
    */
   cl_core.char_names = aux =
     cl__make_hash_table(@'equalp', ecl_make_fixnum(128), /* size */
-                        cl_core.rehash_size,
-                        cl_core.rehash_threshold);
+                        ecl_ct_default_rehash_size,
+                        ecl_ct_default_rehash_threshold);
   for (i = 0; char_names[i].elt.self; i++) {
     cl_object name = (cl_object)(char_names + i);
     cl_object code = ecl_make_fixnum(i);
@@ -676,8 +356,8 @@ cl_boot(int argc, char **argv)
    */
   cl_core.system_properties =
     cl__make_hash_table(@'equal', ecl_make_fixnum(1024), /* size */
-                        cl_core.rehash_size,
-                        cl_core.rehash_threshold);
+                        ecl_ct_default_rehash_size,
+                        ecl_ct_default_rehash_threshold);
 
   ECL_SET(@'*random-state*', ecl_make_random_state(ECL_T));
 
@@ -742,8 +422,8 @@ cl_boot(int argc, char **argv)
    */
   ECL_SET(@'si::*class-name-hash-table*',
           cl__make_hash_table(@'eq', ecl_make_fixnum(1024), /* size */
-                              cl_core.rehash_size,
-                              cl_core.rehash_threshold));
+                              ecl_ct_default_rehash_size,
+                              ecl_ct_default_rehash_threshold));
 
   /*
    * Features.
@@ -784,11 +464,56 @@ cl_boot(int argc, char **argv)
 
   /* Jump to top level */
   ECL_SET(@'*package*', cl_core.user_package);
-  init_unixint(1);
+  ecl_module_unixint->module.enable();
   return 1;
 }
 
-/************************* ENVIRONMENT ROUTINES ***********************/
+/* -- Module definition (auxiliary structures) ---------------------- */
+
+static cl_object
+create_aux()
+{
+  cl_env_ptr the_env = ecl_core.first_env;
+  the_env->method_cache = NULL;
+  the_env->slot_cache = NULL;
+  return ECL_NIL;
+}
+
+static cl_object
+init_env_aux(cl_env_ptr the_env)
+{
+  /* Reader */
+  the_env->string_pool = ECL_NIL;
+  the_env->packages_to_be_created = ECL_NIL;
+  the_env->packages_to_be_created_p = ECL_NIL;
+  /* Format (written in C) */
+#if !defined(ECL_CMU_FORMAT)
+  the_env->fmt_aux_stream = ecl_make_string_output_stream(64, 1);
+#endif
+  /* Bytecodes compiler environment */
+  the_env->c_env = NULL;
+  /* CLOS caches */
+  the_env->method_cache = ecl_make_cache(64, 4096);
+  the_env->slot_cache = ecl_make_cache(3, 4096);
+  return ECL_NIL;
+}
+
+ecl_def_ct_base_string(str_aux, "AUX", 3, static, const);
+
+static struct ecl_module module_aux = {
+  .name = str_aux,
+  .create = create_aux,
+  .enable = ecl_module_no_op,
+  .init_env = init_env_aux,
+  .init_cpu = ecl_module_no_op_env,
+  .free_cpu = ecl_module_no_op_cpu,
+  .free_env = ecl_module_no_op_env,
+  .disable = ecl_module_no_op,
+  .destroy = ecl_module_no_op
+};
+cl_object ecl_module_aux = (cl_object)&module_aux;
+
+/* -- Operating system environment routines ------------------------- */
 
 @(defun ext::quit (&optional (code ecl_make_fixnum(0)) (kill_all_threads ECL_T))
 @ {
@@ -814,8 +539,8 @@ cl_boot(int argc, char **argv)
     }
 #endif
     ECL_SET(@'ext::*program-exit-code*', code);
-    if (the_env->frs_org <= the_env->frs_top)
-      ecl_unwind(the_env, the_env->frs_org);
+    if (the_env->frs_stack.org <= the_env->frs_stack.top)
+      ecl_unwind(the_env, the_env->frs_stack.org);
     si_exit(1, code);
   }
 @)

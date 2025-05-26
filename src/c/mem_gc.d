@@ -1,17 +1,16 @@
 /* -*- Mode: C; c-basic-offset: 2; indent-tabs-mode: nil -*- */
 /* vim: set filetype=c tabstop=2 shiftwidth=2 expandtab: */
 
-/*
- * alloc_2.c - memory allocation based on the Boehm GC
- *
- * Copyright (c) 2001 Juan Jose Garcia Ripoll
- *
- * See file 'LICENSE' for the copyright details.
- *
- */
+/* mem_gc.d - automatic memory allocator and garbage collector based on bdwgc  */
+
+/* -- imports ---------------------------------------------------------------- */
+#include <ecl/ecl.h>
+#include <ecl/ecl-inl.h>
+#include <ecl/internal.h>
+#include <ecl/external.h>
 
 #include <stdio.h>
-#include <ecl/ecl.h>
+
 #ifdef ECL_THREADS
 # ifdef ECL_WINDOWS_THREADS
 #  include <windows.h>
@@ -19,21 +18,24 @@
 #  include <pthread.h>
 # endif
 #endif
+
 #include <ecl/ecl-inl.h>
 #include <ecl/internal.h>
 #include <ecl/page.h>
+
 #ifdef ECL_WSOCK
-#include <winsock.h>
+# include <winsock.h>
 #endif
 
 #ifdef GBC_BOEHM
-#include <gc/gc_mark.h>
+# include <gc/gc_mark.h>
+#endif
 
 static void (*GC_old_start_callback)(void) = NULL;
 static void gather_statistics(void);
 static void update_bytes_consed(void);
 static void ecl_mark_env(struct cl_env_struct *env);
- 
+
 #ifdef GBC_BOEHM_PRECISE
 # if GBC_BOEHM
 #  undef GBC_BOEHM_PRECISE
@@ -45,22 +47,20 @@ static void **cl_object_free_list;
 # endif
 #endif
 
-/**********************************************************
- *              OBJECT ALLOCATION                         *
- **********************************************************/
+/* -- object allocation ------------------------------------------------------ */
 
 void
 _ecl_set_max_heap_size(size_t new_size)
 {
   const cl_env_ptr the_env = ecl_process_env();
   ecl_disable_interrupts_env(the_env);
-  GC_set_max_heap_size(cl_core.max_heap_size = new_size);
+  GC_set_max_heap_size(ecl_core.max_heap_size = new_size);
   if (new_size == 0) {
     cl_index size = ecl_option_values[ECL_OPT_HEAP_SAFETY_AREA];
-    cl_core.safety_region = ecl_alloc_atomic_unprotected(size);
-  } else if (cl_core.safety_region) {
-    GC_FREE(cl_core.safety_region);
-    cl_core.safety_region = 0;
+    ecl_core.safety_region = ecl_alloc_atomic_unprotected(size);
+  } else if (ecl_core.safety_region) {
+    GC_FREE(ecl_core.safety_region);
+    ecl_core.safety_region = 0;
   }
   ecl_enable_interrupts_env(the_env);
 }
@@ -85,18 +85,18 @@ out_of_memory(size_t requested_bytes)
   int interrupts = the_env->disable_interrupts;
   int method = 0;
   void *output;
-  /* Disable interrupts only with the ext::*interrupts-enabled*
-   * mechanism to allow for writes in the thread local environment */
+  /* Disable interrupts only with the ECL_INTERRUPTS_ENABLED mechanism to allow
+   * for writes in the thread local environment */
   if (interrupts)
     ecl_enable_interrupts_env(the_env);
-  ecl_bds_bind(the_env, @'ext::*interrupts-enabled*', ECL_NIL);
+  ecl_bds_bind(the_env, ECL_INTERRUPTS_ENABLED, ECL_NIL);
   /* Free the input / output buffers */
   the_env->string_pool = ECL_NIL;
 
   /* The out of memory condition may happen in more than one thread */
   /* But then we have to ensure the error has not been solved */
 #ifdef ECL_THREADS
-  ecl_mutex_lock(&cl_core.error_lock);
+  ecl_mutex_lock(&ecl_core.error_lock);
   ECL_UNWIND_PROTECT_BEGIN(the_env)
 #endif
   {
@@ -111,23 +111,23 @@ out_of_memory(size_t requested_bytes)
         goto OUTPUT;
       }
     }
-    if (cl_core.max_heap_size == 0) {
+    if (ecl_core.max_heap_size == 0) {
       /* We did not set any limit in the amount of memory,
        * yet we failed, or we had some limits but we have
        * not reached them. */
-      if (cl_core.safety_region) {
+      if (ecl_core.safety_region) {
         /* We can free some memory and try handling the error */
-        GC_FREE(cl_core.safety_region);
+        GC_FREE(ecl_core.safety_region);
         the_env->string_pool = ECL_NIL;
-        cl_core.safety_region = 0;
+        ecl_core.safety_region = 0;
         method = 0;
       } else {
         /* No possibility of continuing */
         method = 2;
       }
     } else {
-      cl_core.max_heap_size += ecl_option_values[ECL_OPT_HEAP_SAFETY_AREA];
-      GC_set_max_heap_size(cl_core.max_heap_size);
+      ecl_core.max_heap_size += ecl_option_values[ECL_OPT_HEAP_SAFETY_AREA];
+      GC_set_max_heap_size(ecl_core.max_heap_size);
       method = 1;
     }
   OUTPUT:
@@ -135,7 +135,7 @@ out_of_memory(size_t requested_bytes)
   }
 #ifdef ECL_THREADS
   ECL_UNWIND_PROTECT_EXIT {
-    ecl_mutex_unlock(&cl_core.error_lock);
+    ecl_mutex_unlock(&ecl_core.error_lock);
   } ECL_UNWIND_PROTECT_END;
 #endif
   ecl_bds_unwind1(the_env);
@@ -143,8 +143,7 @@ out_of_memory(size_t requested_bytes)
   switch (method) {
   case 0: cl_error(1, @'ext::storage-exhausted');
     break;
-  case 1: cl_cerror(2, @"Extend heap size",
-                    @'ext::storage-exhausted');
+  case 1: cl_cerror(2, @"Extend heap size", @'ext::storage-exhausted');
     break;
   case 2:
     return output;
@@ -154,8 +153,8 @@ out_of_memory(size_t requested_bytes)
   }
   if (!interrupts)
     ecl_disable_interrupts_env(the_env);
-  GC_set_max_heap_size(cl_core.max_heap_size +=
-                       cl_core.max_heap_size / 2);
+  ecl_core.max_heap_size += (ecl_core.max_heap_size / 2);
+  GC_set_max_heap_size(ecl_core.max_heap_size);
   /* Default allocation. Note that we do not allocate atomic. */
   return GC_MALLOC(requested_bytes);
 }
@@ -470,6 +469,56 @@ ecl_dealloc(void *ptr)
   ecl_enable_interrupts_env(the_env);
 }
 
+/* -- weak pointers ---------------------------------------------------------- */
+
+cl_object
+ecl_alloc_weak_pointer(cl_object o)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  struct ecl_weak_pointer *obj;
+  ecl_disable_interrupts_env(the_env);
+  obj = GC_MALLOC_ATOMIC(sizeof(struct ecl_weak_pointer));
+  ecl_enable_interrupts_env(the_env);
+  obj->t = t_weak_pointer;
+  obj->value = o;
+  if (!ECL_IMMEDIATE(o)) {
+    GC_GENERAL_REGISTER_DISAPPEARING_LINK((void**)&(obj->value), (void*)o);
+    si_set_finalizer((cl_object)obj, ECL_T);
+  }
+  return (cl_object)obj;
+}
+
+static cl_object
+ecl_weak_pointer_value(cl_object o)
+{
+  return ecl_weak_pointer(o);
+}
+
+cl_object
+si_make_weak_pointer(cl_object o)
+{
+  cl_object pointer = ecl_alloc_weak_pointer(o);
+  @(return pointer);
+}
+
+cl_object
+si_weak_pointer_value(cl_object o)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object value;
+  if (ecl_unlikely(ecl_t_of(o) != t_weak_pointer))
+    FEwrong_type_only_arg(@[ext::weak-pointer-value], o,
+                          @[ext::weak-pointer]);
+  value = (cl_object)GC_call_with_alloc_lock((GC_fn_type)ecl_weak_pointer_value, o);
+  if (value) {
+    ecl_return2(the_env, value, ECL_T);
+  } else {
+    ecl_return2(the_env, ECL_NIL, ECL_NIL);
+  }
+}
+
+/* -- graph traversal -------------------------------------------------------- */
+
 #ifdef GBC_BOEHM_PRECISE
 static cl_index
 to_bitmap(void *x, void *y)
@@ -552,6 +601,8 @@ void init_type_info (void)
   init_tm(t_codeblock, "CODEBLOCK", sizeof(struct ecl_codeblock), -1);
   init_tm(t_foreign, "FOREIGN", sizeof(struct ecl_foreign), 2);
   init_tm(t_frame, "STACK-FRAME", sizeof(struct ecl_stack_frame), 0);
+  init_tm(t_exception, "EXCEPTION", sizeof(struct ecl_exception), 3);
+  init_tm(t_module, "MODULE", sizeof(struct ecl_module), 2);
   init_tm(t_weak_pointer, "WEAK-POINTER", sizeof(struct ecl_weak_pointer), 0);
 #ifdef ECL_SSE2
   init_tm(t_sse_pack, "SSE-PACK", sizeof(struct ecl_sse_pack), 0);
@@ -710,6 +761,11 @@ void init_type_info (void)
     to_bitmap(&o, &(o.foreign.tag));
   type_info[t_frame].descriptor =
     to_bitmap(&o, &(o.frame.env));
+  type_info[t_exception].descriptor =
+    to_bitmap(&o, &(o.exception.arg1)) |
+    to_bitmap(&o, &(o.exception.arg2)) |
+    to_bitmap(&o, &(o.exception.arg3));
+  type_info[t_module].descriptor = 0;
   type_info[t_weak_pointer].descriptor = 0;
 #ifdef ECL_SSE2
   type_info[t_sse_pack].descriptor = 0;
@@ -744,78 +800,7 @@ extern void (*GC_push_other_roots)();
 static void (*old_GC_push_other_roots)();
 static void stacks_scanner();
 
-void
-init_alloc(int pass)
-{
-  if (pass == 1) {
-    GC_enable();
-    return;
-  }
-  /*
-   * Garbage collector restrictions: we set up the garbage collector
-   * library to work as follows
-   *
-   * 1) The garbage collector shall not scan shared libraries
-   *    explicitely.
-   * 2) We only detect objects that are referenced by a pointer to
-   *    the begining or to the first byte.
-   * 3) Out of the incremental garbage collector, we only use the
-   *    generational component.
-   * 4) GC should handle fork() which is used to run subprocess on
-   *    some platforms.
-   */
-  GC_set_no_dls(1);
-  GC_set_all_interior_pointers(0);
-  GC_set_time_limit(GC_TIME_UNLIMITED);
-#ifndef ECL_MS_WINDOWS_HOST
-  GC_set_handle_fork(1);
-#endif
-  GC_init();
-#ifdef ECL_THREADS
-# if GC_VERSION_MAJOR > 7 || GC_VERSION_MINOR > 1
-  GC_allow_register_threads();
-# endif
-#endif
-  if (ecl_option_values[ECL_OPT_INCREMENTAL_GC]) {
-    GC_enable_incremental();
-  }
-  GC_register_displacement(1);
-  GC_clear_roots();
-  GC_disable();
-
-#ifdef GBC_BOEHM_PRECISE
-# ifdef GBC_BOEHM_OWN_MARKER
-  cl_object_free_list = (void **)GC_new_free_list_inner();
-  cl_object_mark_proc_index = GC_new_proc((GC_mark_proc)cl_object_mark_proc);
-  cl_object_kind = GC_new_kind_inner(cl_object_free_list,
-                                     GC_MAKE_PROC(cl_object_mark_proc_index, 0),
-                                     FALSE, TRUE);
-# endif
-#endif /* !GBC_BOEHM_PRECISE */
-
-  GC_set_max_heap_size(cl_core.max_heap_size = ecl_option_values[ECL_OPT_HEAP_SIZE]);
-  /* Save some memory for the case we get tight. */
-  if (cl_core.max_heap_size == 0) {
-    cl_index size = ecl_option_values[ECL_OPT_HEAP_SAFETY_AREA];
-    cl_core.safety_region = ecl_alloc_atomic_unprotected(size);
-  } else if (cl_core.safety_region) {
-    cl_core.safety_region = 0;
-  }
-
-  init_type_info();
-
-  old_GC_push_other_roots = GC_push_other_roots;
-  GC_push_other_roots = stacks_scanner;
-  GC_old_start_callback = GC_get_start_callback();
-  GC_set_start_callback(gather_statistics);
-  GC_set_java_finalization(1);
-  GC_set_oom_fn(out_of_memory);
-  GC_set_warn_proc(no_warnings);
-}
-
-/**********************************************************
- *              FINALIZATION                              *
- **********************************************************/
+/* -- finalization ----------------------------------------------------------- */
 
 static void
 standard_finalizer(cl_object o)
@@ -889,7 +874,7 @@ standard_finalizer(cl_object o)
   }
   case t_symbol: {
     if (o->symbol.binding != ECL_MISSING_SPECIAL_BINDING) {
-      ecl_atomic_push(&cl_core.reused_indices, ecl_make_fixnum(o->symbol.binding));
+      ecl_atomic_push(&ecl_core.reused_indices, ecl_make_fixnum(o->symbol.binding));
       o->symbol.binding = ECL_MISSING_SPECIAL_BINDING;
     }
   }
@@ -1052,6 +1037,8 @@ si_set_finalizer(cl_object o, cl_object finalizer)
   @(return);
 }
 
+/* -- GC stats --------------------------------------------------------------- */
+
 /* If we do not build our own version of the library, we do not have
  * control over the existence of this variable. */
 #if GBC_BOEHM == 0
@@ -1066,33 +1053,33 @@ si_gc_stats(cl_object enable)
   cl_object old_status;
   cl_object size1;
   cl_object size2;
-  if (cl_core.gc_stats == 0) {
+  if (ecl_core.gc_stats == 0) {
     old_status = ECL_NIL;
   } else if (GC_print_stats) {
     old_status = @':full';
   } else {
     old_status = ECL_T;
   }
-  if (cl_core.bytes_consed == ECL_NIL) {
-    cl_core.bytes_consed = ecl_alloc_object(t_bignum);
-    mpz_init2(ecl_bignum(cl_core.bytes_consed), 128);
-    cl_core.gc_counter = ecl_alloc_object(t_bignum);
-    mpz_init2(ecl_bignum(cl_core.gc_counter), 128);
+  if (ecl_core.bytes_consed == ECL_NIL) {
+    ecl_core.bytes_consed = ecl_alloc_object(t_bignum);
+    mpz_init2(ecl_bignum(ecl_core.bytes_consed), 128);
+    ecl_core.gc_counter = ecl_alloc_object(t_bignum);
+    mpz_init2(ecl_bignum(ecl_core.gc_counter), 128);
   }
 
   update_bytes_consed();
   /* We need fresh copies of the bignums */
-  size1 = _ecl_big_register_copy(cl_core.bytes_consed);
-  size2 = _ecl_big_register_copy(cl_core.gc_counter);
+  size1 = _ecl_big_register_copy(ecl_core.bytes_consed);
+  size2 = _ecl_big_register_copy(ecl_core.gc_counter);
 
   if (enable == ECL_NIL) {
     GC_print_stats = 0;
-    cl_core.gc_stats = 0;
+    ecl_core.gc_stats = 0;
   } else if (enable == ecl_make_fixnum(0)) {
-    mpz_set_ui(ecl_bignum(cl_core.bytes_consed), 0);
-    mpz_set_ui(ecl_bignum(cl_core.gc_counter), 0);
+    mpz_set_ui(ecl_bignum(ecl_core.bytes_consed), 0);
+    mpz_set_ui(ecl_bignum(ecl_core.gc_counter), 0);
   } else {
-    cl_core.gc_stats = 1;
+    ecl_core.gc_stats = 1;
     GC_print_stats = (enable == @':full');
   }
   @(return size1 size2 old_status);
@@ -1105,10 +1092,10 @@ static void
 gather_statistics()
 {
   /* GC stats rely on bignums */
-  if (cl_core.gc_stats) {
+  if (ecl_core.gc_stats) {
     update_bytes_consed();
-    mpz_add_ui(ecl_bignum(cl_core.gc_counter),
-               ecl_bignum(cl_core.gc_counter),
+    mpz_add_ui(ecl_bignum(ecl_core.gc_counter),
+               ecl_bignum(ecl_core.gc_counter),
                1);
   }
   if (GC_old_start_callback)
@@ -1118,8 +1105,8 @@ gather_statistics()
 static void
 update_bytes_consed () {
 #if GBC_BOEHM == 0
-  mpz_add_ui(ecl_bignum(cl_core.bytes_consed),
-             ecl_bignum(cl_core.bytes_consed),
+  mpz_add_ui(ecl_bignum(ecl_core.bytes_consed),
+             ecl_bignum(ecl_core.bytes_consed),
              GC_get_bytes_since_gc());
 #else
   /* This is not accurate and may wrap around. We try to detect this
@@ -1130,48 +1117,46 @@ update_bytes_consed () {
   if (bytes > new_bytes) {
     cl_index wrapped;
     wrapped = ~((cl_index)0) - bytes;
-    mpz_add_ui(ecl_bignum(cl_core.bytes_consed),
-               ecl_bignum(cl_core.bytes_consed),
+    mpz_add_ui(ecl_bignum(ecl_core.bytes_consed),
+               ecl_bignum(ecl_core.bytes_consed),
                wrapped);
-    mpz_add_ui(ecl_bignum(cl_core.bytes_consed),
-               ecl_bignum(cl_core.bytes_consed),
+    mpz_add_ui(ecl_bignum(ecl_core.bytes_consed),
+               ecl_bignum(ecl_core.bytes_consed),
                new_bytes);
   } else {
-    mpz_add_ui(ecl_bignum(cl_core.bytes_consed),
-               ecl_bignum(cl_core.bytes_consed),
+    mpz_add_ui(ecl_bignum(ecl_core.bytes_consed),
+               ecl_bignum(ecl_core.bytes_consed),
                new_bytes - bytes);
   }
   bytes = new_bytes;
 #endif
 }
 
-/**********************************************************
- *              GARBAGE COLLECTOR                         *
- **********************************************************/
+/* -- garbage collection ----------------------------------------------------- */
 
 static void
 ecl_mark_env(struct cl_env_struct *env)
 {
-  if (env->stack) {
-    GC_push_conditional((void *)env->stack, (void *)env->stack_top, 1);
-    GC_set_mark_bit((void *)env->stack);
-  }
-  if (env->frs_top) {
-    GC_push_conditional((void *)env->frs_org, (void *)(env->frs_top+1), 1);
-    GC_set_mark_bit((void *)env->frs_org);
-  }
-  if (env->bds_top) {
-    GC_push_conditional((void *)env->bds_org, (void *)(env->bds_top+1), 1);
-    GC_set_mark_bit((void *)env->bds_org);
-  }
-  /* When not using threads, "env" is mmaped or statically allocated. */
+  /* Environments and stacks are allocated without GC */
+  if (env->run_stack.org)
+    GC_push_all((void *)env->run_stack.org, (void *)env->run_stack.top);
+  if (env->frs_stack.org)
+    GC_push_all((void *)env->frs_stack.org, (void *)(env->frs_stack.top+1));
+  if (env->bds_stack.org)
+    GC_push_all((void *)env->bds_stack.org, (void *)(env->bds_stack.top+1));
+#ifdef ECL_THREADS
+  if (env->bds_stack.tl_bindings)
+    GC_push_all((void *)env->bds_stack.tl_bindings,
+                (void *)(env->bds_stack.tl_bindings
+                         + env->bds_stack.tl_bindings_size));
+#endif
   GC_push_all((void *)env, (void *)(env + 1));
 }
 
 static void
 stacks_scanner()
 {
-  cl_object l = cl_core.libraries;
+  cl_object l = ecl_core.libraries;
   loop_for_on_unsafe(l) {
     cl_object dll = ECL_CONS_CAR(l);
     if (dll->cblock.locked) {
@@ -1179,29 +1164,24 @@ stacks_scanner()
       GC_set_mark_bit((void *)dll);
     }
   } end_loop_for_on_unsafe(l);
+  /* ECL runtime */
+  GC_push_all((void *)(&ecl_core), (void *)(&ecl_core + 1));
+  GC_push_all((void *)(ECL_SIGNAL_HANDLERS),
+              (void *)(ECL_SIGNAL_HANDLERS + 1));
+  /* Common Lisp */
   GC_push_all((void *)(&cl_core), (void *)(&cl_core + 1));
   GC_push_all((void *)cl_symbols, (void *)(cl_symbols + cl_num_symbols_in_core));
-  ecl_mark_env(cl_core.first_env);
+  ecl_mark_env(ecl_core.first_env);
 #ifdef ECL_THREADS
-  l = cl_core.processes;
-  if (l != OBJNULL) {
-    cl_index i, size;
-    for (i = 0, size = l->vector.dim; i < size; i++) {
-      cl_object process = l->vector.self.t[i];
-      if (!Null(process)) {
-        cl_env_ptr env = process->process.env;
-        if (env && (env != cl_core.first_env)) ecl_mark_env(env);
-      }
-    }
-  }
+  loop_across_stack_fifo(_env, ecl_core.threads) {
+    cl_env_ptr env = ecl_cast_ptr(cl_env_ptr, _env);
+    if(env != ecl_core.first_env)
+      ecl_mark_env(env);
+  } end_loop_across_stack();
 #endif
   if (old_GC_push_other_roots)
     (*old_GC_push_other_roots)();
 }
-
-/**********************************************************
- *              GARBAGE COLLECTION                        *
- **********************************************************/
 
 void
 ecl_register_root(cl_object *p)
@@ -1232,54 +1212,130 @@ si_gc_dump()
   @(return);
 }
 
-/**********************************************************************
- * WEAK POINTERS
- */
+/* -- module definition ------------------------------------------------------ */
 
-cl_object
-ecl_alloc_weak_pointer(cl_object o)
+static cl_object
+create_gc()
 {
-  const cl_env_ptr the_env = ecl_process_env();
-  struct ecl_weak_pointer *obj;
-  ecl_disable_interrupts_env(the_env);
-  obj = GC_MALLOC_ATOMIC(sizeof(struct ecl_weak_pointer));
-  ecl_enable_interrupts_env(the_env);
-  obj->t = t_weak_pointer;
-  obj->value = o;
-  if (!ECL_IMMEDIATE(o)) {
-    GC_GENERAL_REGISTER_DISAPPEARING_LINK((void**)&(obj->value), (void*)o);
-    si_set_finalizer((cl_object)obj, ECL_T);
+  /*
+   * Garbage collector restrictions: we set up the garbage collector
+   * library to work as follows
+   *
+   * 1) The garbage collector shall not scan shared libraries
+   *    explicitely.
+   * 2) We only detect objects that are referenced by a pointer to
+   *    the begining or to the first byte.
+   * 3) Out of the incremental garbage collector, we only use the
+   *    generational component.
+   * 4) GC should handle fork() which is used to run subprocess on
+   *    some platforms.
+   */
+  GC_set_no_dls(1);
+  GC_set_all_interior_pointers(0);
+  GC_set_time_limit(GC_TIME_UNLIMITED);
+#ifndef ECL_MS_WINDOWS_HOST
+  GC_set_handle_fork(1);
+#endif
+  GC_init();
+#ifdef ECL_THREADS
+# if GC_VERSION_MAJOR > 7 || GC_VERSION_MINOR > 1
+  GC_allow_register_threads();
+# endif
+#endif
+  if (ecl_option_values[ECL_OPT_INCREMENTAL_GC]) {
+    GC_enable_incremental();
   }
-  return (cl_object)obj;
+  GC_register_displacement(1);
+  GC_clear_roots();
+  GC_disable();
+
+#ifdef GBC_BOEHM_PRECISE
+# ifdef GBC_BOEHM_OWN_MARKER
+  cl_object_free_list = (void **)GC_new_free_list_inner();
+  cl_object_mark_proc_index = GC_new_proc((GC_mark_proc)cl_object_mark_proc);
+  cl_object_kind = GC_new_kind_inner(cl_object_free_list,
+                                     GC_MAKE_PROC(cl_object_mark_proc_index, 0),
+                                     FALSE, TRUE);
+# endif
+#endif /* !GBC_BOEHM_PRECISE */
+  ecl_core.max_heap_size = ecl_option_values[ECL_OPT_HEAP_SIZE];
+  GC_set_max_heap_size(ecl_core.max_heap_size);
+  /* Save some memory for the case we get tight. */
+  if (ecl_core.max_heap_size == 0) {
+    cl_index size = ecl_option_values[ECL_OPT_HEAP_SAFETY_AREA];
+    ecl_core.safety_region = ecl_alloc_atomic_unprotected(size);
+  } else if (ecl_core.safety_region) {
+    ecl_core.safety_region = 0;
+  }
+
+  init_type_info();
+
+  old_GC_push_other_roots = GC_push_other_roots;
+  GC_push_other_roots = stacks_scanner;
+  GC_old_start_callback = GC_get_start_callback();
+  GC_set_start_callback(gather_statistics);
+  GC_set_java_finalization(1);
+  GC_set_oom_fn(out_of_memory);
+  GC_set_warn_proc(no_warnings);
+
+  return ECL_NIL;
 }
 
 static cl_object
-ecl_weak_pointer_value(cl_object o)
+enable_gc ()
 {
-  return ecl_weak_pointer(o);
+  GC_enable();
+  return ECL_NIL;
 }
 
-cl_object
-si_make_weak_pointer(cl_object o)
+static cl_object
+disable_gc ()
 {
-  cl_object pointer = ecl_alloc_weak_pointer(o);
-  @(return pointer);
+  GC_disable();
+  return ECL_NIL;
 }
 
-cl_object
-si_weak_pointer_value(cl_object o)
+static cl_object
+init_cpu(cl_env_ptr the_env)
 {
-  const cl_env_ptr the_env = ecl_process_env();
-  cl_object value;
-  if (ecl_unlikely(ecl_t_of(o) != t_weak_pointer))
-    FEwrong_type_only_arg(@[ext::weak-pointer-value], o,
-                          @[ext::weak-pointer]);
-  value = (cl_object)GC_call_with_alloc_lock((GC_fn_type)ecl_weak_pointer_value, o);
-  if (value) {
-    ecl_return2(the_env, value, ECL_T);
-  } else {
-    ecl_return2(the_env, ECL_NIL, ECL_NIL);
+#ifdef GBC_BOEHM
+  struct GC_stack_base stack;
+  GC_get_stack_base(&stack);
+  the_env->c_stack.org = (char*)stack.mem_base;
+# ifdef ECL_THREADS
+  if (GC_thread_is_registered() == 0) {
+    GC_register_my_thread(&stack);
   }
+# endif
+#endif
+  return ECL_NIL;
 }
 
-#endif /* GBC_BOEHM */
+static cl_object
+free_cpu()
+{
+#ifdef GBC_BOEHM
+# ifdef ECL_THREADS
+  if (GC_thread_is_registered() == 1) {
+    GC_unregister_my_thread();
+  }
+# endif
+#endif
+  return ECL_NIL;
+}
+
+ecl_def_ct_base_string(str_gc, "GC", 2, static, const);
+
+static struct ecl_module module_gc = {
+  .name = str_gc,
+  .create = create_gc,
+  .enable = enable_gc,
+  .init_env = ecl_module_no_op_env,
+  .init_cpu = init_cpu,
+  .free_cpu = free_cpu,
+  .free_env = ecl_module_no_op_env,
+  .disable = disable_gc,
+  .destroy = ecl_module_no_op
+};
+
+cl_object ecl_module_gc = (cl_object)&module_gc;
