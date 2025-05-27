@@ -345,12 +345,18 @@ comment_reader(int narg, cl_object strm, cl_object c)
 static cl_object
 lparen_reader(int narg, cl_object strm, cl_object c)
 {
-  /* xxx broken recursive read */
-  /* cl_object stack = nucl_accept(strm, ECL_CODE_CHAR(')')); */
-  /* return nucl_stack_to_list(stack); */
-  cl_object stack = nucl_read_until(strm, ')');
-  ecl_stack_popu(stack);
-  return ecl_cons(ECL_CODE_CHAR('L'), nucl_stack_to_string(stack));
+  cl_object stack = ecl_make_stack(0), object;
+  cl_object delim = ECL_CODE_CHAR(')');
+  do {
+    object = nucl_accept(strm, delim);
+    if(Null(object))
+      ecl_internal_error("Unexpected end of file");
+    else if(ecl_eql(object, delim))
+      break;
+    else
+      ecl_stack_push(stack, object);
+  } while(1);
+  return nucl_stack_to_list(stack);
 }
 
 static cl_object
@@ -462,15 +468,30 @@ init_nucl_reader(void)
 }
 
 static cl_object
+skip_whitespace(cl_object strm, cl_object delim)
+{
+  struct ecl_readtable_entry *entry = NULL;
+  cl_object ch = ECL_NIL;
+  do {
+    ch = si_read_char(strm, delim);
+    if (Null(ch) || ecl_eql(ch, delim)) return ch;
+    entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
+    if (entry->syntax_type != cat_whitespace) {
+      return ch;
+    }
+  } while(1);
+}
+
+static cl_object
 nucl_accept(cl_object strm, cl_object delim)
 {
   struct ecl_readtable_entry *entry = NULL;
   cl_object stack = ecl_make_stack(0);
   cl_object ch = ECL_NIL;
   cl_object result = ECL_NIL;
-  ch = si_read_char(strm, delim);
-  if (ecl_eql(delim, ch)) {
-    return OBJNULL;
+  ch = skip_whitespace(strm, delim);
+  if (Null(ch) || ecl_eql(delim, ch)) {
+    return ch;
   }
   entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
   switch (entry->syntax_type) {
@@ -484,9 +505,6 @@ nucl_accept(cl_object strm, cl_object delim)
     break;
   case cat_terminating:
     result = _ecl_funcall3(entry->dispatch, strm, ch);
-    break;
-  case cat_whitespace:
-    result = OBJNULL;
     break;
   default:
     ecl_internal_error("Expecting too much, aren't we?");
