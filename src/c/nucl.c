@@ -6,6 +6,7 @@
 #include <ecl/internal.h>
 #include <ecl/external.h>
 #include <ecl/bytecodes.h>
+#include <string.h>             /* for nucl_strcmp */
 
 ecl_def_constant(ecl_ct_resume_tag, ECL_NIL, "RESUME-TAG", 10);
 
@@ -134,7 +135,6 @@ nucl_stack_pop(void)
 cl_object
 nucl_alloc_base_string(cl_index s)
 {
-  int i;
   cl_object x = ecl_alloc_compact_object(t_base_string, s+1);
   x->base_string.self = ECL_COMPACT_OBJECT_EXTRA(x);
   x->base_string.self[s] = '\0';
@@ -142,6 +142,30 @@ nucl_alloc_base_string(cl_index s)
   x->base_string.flags = 0; /* no fill pointer, not adjustable */
   x->base_string.displaced = ECL_NIL;
   x->base_string.dim = x->base_string.fillp = s;
+  return x;
+}
+
+cl_object
+nucl_alloc_symbol(cl_object name, cl_object value)
+{
+  cl_object x = ecl_alloc_object(t_symbol);
+  x->symbol.name = name;
+  x->symbol.cname = ECL_NIL;
+#ifdef ECL_THREADS
+  x->symbol.binding = ECL_MISSING_SPECIAL_BINDING;
+#endif
+  ECL_SET(x,value);
+  ECL_FMAKUNBOUND(x);
+  x->symbol.undef_entry = NULL; /* ecl_undefined_function_entry */
+  x->symbol.macfun = ECL_NIL;
+  x->symbol.sfdef = ECL_NIL;
+  x->symbol.plist = ECL_NIL;
+  x->symbol.hpack = ECL_NIL;
+  x->symbol.stype = ecl_stp_ordinary;
+#ifdef NUCL
+  /* Rethink finalization(!) */
+  ecl_set_finalizer_unprotected(x, ECL_T);
+#endif
   return x;
 }
 
@@ -226,21 +250,40 @@ nucl_stack_to_hexnum(void)
 /* Our dictionary is based on symbols. Each symbol in a dictionary has a name
    and a value. We may need to rethink it at some point.  */
 
-/* /\* GC won't catch pointers from constexpr symbols unless registered as root. *\/ */
-/* static cl_object nucl_dictionary */
-/* = ecl_cast_ptr(cl_object,&(ecl_constexpr_symbol(ecl_stp_special, "*DT*", ECL_NIL))); */
-
-#define dict_entry(name,value) \
+#define make_dict_entry(name,value) \
   ecl_cast_ptr(cl_object, &ecl_constexpr_symbol(ecl_stp_special, name, value))
 
-cl_object
-nucl_dictionary[] = {
-  dict_entry(":", ECL_NIL),
-  dict_entry("!", ECL_NIL),
+
+static cl_object nucl_dt = make_dict_entry("*DT*", ECL_NIL); /* ha! */
+
+static cl_object nucl_dictionary_default_entries[] = {
+  make_dict_entry(":", ECL_NIL),
+  make_dict_entry("!", ECL_NIL),
   NULL,
 };
 
-#include <string.h>
+static void
+init_nucl_dictionary(void)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ecl_make_stack(2);
+  ECL_SETQ(the_env, nucl_dt, dict);
+  cl_object *iterator = nucl_dictionary_default_entries;
+  for(; *iterator != NULL; iterator++) {
+    ecl_stack_push(dict, *iterator);
+  }
+}
+
+static void
+free_nucl_dictionary(void)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  ecl_free_stack(dict);
+  ECL_SETQ(the_env, nucl_dt, ECL_NIL);
+}
+
+
 static bool
 nucl_strcmp(cl_object x, cl_object y)
 {
@@ -251,14 +294,32 @@ nucl_strcmp(cl_object x, cl_object y)
 static cl_object
 nucl_search_dictionary(cl_object name)
 {
-  cl_object *iterator = nucl_dictionary;
-  for(; *iterator != NULL; iterator++) {
-    cl_object symbol = *iterator;
+  /* We iterate from the last element to allow shadowing if we decide on it. */
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  loop_across_stack_fifo(symbol, dict) {
     cl_object s_name = symbol->symbol.name;
     if (nucl_strcmp(name, s_name))
       return symbol;
-  }
+  } end_loop_across_stack();
   return ECL_UNBOUND;
+}
+
+static cl_object
+nucl_extend_dictionary(cl_object name, cl_object value)
+{
+  cl_env_ptr the_env = ecl_core.first_env;
+  cl_object entry = nucl_search_dictionary(name);
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  if(entry != ECL_UNBOUND) {
+    /* Design decision: error, overwrite or shadow? Separate ops? A Flag? */
+    ECL_SETQ(the_env,entry,value);
+    return entry;
+  }
+  ecl_internal_error("sorry! allocate me.");
+  entry = nucl_alloc_symbol(name,value); /* make_dict_entry ends on a stack */
+  ecl_stack_push(dict, entry);
+  return entry;
 }
 
 /* -- Lali-ho I/O starts here ----------------------------------------------- */
@@ -635,6 +696,7 @@ smoke_accept (void)
   cl_object istrm = ecl_make_nucl_stream(stdin);
   cl_object result = ECL_NIL;
   init_nucl_reader();
+  init_nucl_dictionary();
   printf(">>> smoke_accept: readtable is %p\n", rtable);
   nucl_write_cstr(ostrm, "token> ");
   result = nucl_accept(istrm, ECL_NIL);
@@ -651,6 +713,7 @@ void nucl_repl (void)
   cl_object result = ECL_NIL;
   cl_object delim = ECL_CODE_CHAR('\n');
   init_nucl_reader();
+  init_nucl_dictionary();
   do {
     nucl_write_cstr(ostrm, "nucl> ");
     do { result = nucl_accept(istrm, delim); } while (ecl_eql(result,delim));
