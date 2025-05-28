@@ -223,6 +223,44 @@ nucl_stack_to_hexnum(void)
   return ecl_make_fixnum((cl_fixnum)acc);
 }
 
+/* Our dictionary is based on symbols. Each symbol in a dictionary has a name
+   and a value. We may need to rethink it at some point.  */
+
+/* /\* GC won't catch pointers from constexpr symbols unless registered as root. *\/ */
+/* static cl_object nucl_dictionary */
+/* = ecl_cast_ptr(cl_object,&(ecl_constexpr_symbol(ecl_stp_special, "*DT*", ECL_NIL))); */
+
+#define dict_entry(name,value) \
+  ecl_cast_ptr(cl_object, &ecl_constexpr_symbol(ecl_stp_special, name, value))
+
+cl_object
+nucl_dictionary[] = {
+  dict_entry(":", ECL_NIL),
+  dict_entry("!", ECL_NIL),
+  NULL,
+};
+
+#include <string.h>
+static bool
+nucl_strcmp(cl_object x, cl_object y)
+{
+  /* only base strings */
+  return !memcmp(x->base_string.self, y->base_string.self, x->base_string.fillp);
+}
+
+static cl_object
+nucl_search_dictionary(cl_object name)
+{
+  cl_object *iterator = nucl_dictionary;
+  for(; *iterator != NULL; iterator++) {
+    cl_object symbol = *iterator;
+    cl_object s_name = symbol->symbol.name;
+    if (nucl_strcmp(name, s_name))
+      return symbol;
+  }
+  return ECL_UNBOUND;
+}
+
 /* -- Lali-ho I/O starts here ----------------------------------------------- */
 
 cl_object
@@ -306,8 +344,7 @@ nucl_write_object(cl_object strm, cl_object self)
     break;
   case t_symbol:                /* ignores packages, introduce t_token? */
     reg = self->symbol.name;
-    for(aux=0; aux<reg->string.fillp; aux++)
-      nucl_write_string(strm, reg);
+    nucl_write_string(strm, reg);
     break;
   case t_vector:
     nucl_write_cstr(strm, "[");
@@ -433,7 +470,7 @@ symbol_reader(int narg, cl_object strm, cl_object c)
 {
   default_reader(2, strm, c);
   cl_object string = nucl_stack_to_string();
-  return ecl_cons(ECL_CODE_CHAR('T'), string);
+  return nucl_search_dictionary(string);
 }
 
 static cl_object
@@ -534,8 +571,8 @@ skip_whitespace(cl_object strm, cl_object delim)
   struct ecl_readtable_entry *entry = NULL;
   cl_object ch = ECL_NIL;
   do {
-    ch = si_read_char(strm, ECL_UNBOUND);
-    if (ch == ECL_UNBOUND || ecl_eql(ch, delim)) return ch;
+    ch = si_read_char(strm, ECL_DUMMY_TAG);
+    if (ch == ECL_DUMMY_TAG || ecl_eql(ch, delim)) return ch;
     entry = nucl_readtable_get(rtable, ECL_CHAR_CODE(ch));
     if (entry->syntax_type != cat_whitespace) {
       return ch;
@@ -551,7 +588,7 @@ nucl_accept(cl_object strm, cl_object delim)
   cl_object ch = ECL_NIL;
   cl_object result = ECL_NIL;
   ch = skip_whitespace(strm, delim);
-  if (ch == ECL_UNBOUND || ecl_eql(delim, ch)) {
+  if (ch == ECL_DUMMY_TAG || ecl_eql(delim, ch)) {
     close_nucl_frame(frame);
     return ch;
   }
@@ -605,10 +642,7 @@ smoke_accept (void)
   printf("\n");
 }
 
-/* -- Forth-like dictionary ------------------------------------------------- */
-
-/* Our dictionary is based on symbols. Each symbol in a dictionary has a name
-   and a value.  */
+/* -- REPL ------------------------------------------------------------------ */
 
 void nucl_repl (void)
 {
@@ -620,7 +654,7 @@ void nucl_repl (void)
   do {
     nucl_write_cstr(ostrm, "nucl> ");
     do { result = nucl_accept(istrm, delim); } while (ecl_eql(result,delim));
-    if (result==ECL_UNBOUND) {
+    if (result==ECL_DUMMY_TAG) {
       nucl_write_cstr(ostrm, "... exit\n");
       break;
     }
