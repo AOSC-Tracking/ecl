@@ -787,14 +787,28 @@ cl_object nucl_word_ps(int narg, cl_object op) {
   nucl_write_cstr(strm, "] ");
   loop_across_frame_fifo(elt, frame) {
     nucl_write_object(strm, elt);
-    if(--size) nucl_write_cstr(strm, " ");
+    nucl_write_cstr(strm, " ");
   } end_loop_across_frame();
   return size;
 }
 
+cl_object nucl_word_dt(int narg, cl_object op) {
+  cl_object strm = nucl_stdout();
+  cl_index ssize = nucl_stack_size();
+  if(ssize == 0) {
+    nucl_write_cstr(strm, "error: stack underflow");
+    return ECL_NIL;
+  } else {
+    cl_object elt = nucl_stack_pop();
+    nucl_write_object(strm, elt);
+    nucl_write_cstr(strm, " ");
+    return elt;
+  }
+}
+
 ecl_def_function(_nucl_word_df, nucl_word_df, static, const);
 ecl_def_function(_nucl_word_ps, nucl_word_ps, static, const);
-
+ecl_def_function(_nucl_word_dt, nucl_word_dt, static, const);
 
 /* Our dictionary is based on symbols. Each symbol in a dictionary has a name
    and a value. We may need to rethink it at some point.  */
@@ -804,7 +818,8 @@ ecl_def_function(_nucl_word_ps, nucl_word_ps, static, const);
 
 static cl_object nucl_dictionary_default_entries[] = {
   make_dict_entry(":", _nucl_word_df),
-  make_dict_entry("!", _nucl_word_ps),
+  make_dict_entry("?", _nucl_word_ps),
+  make_dict_entry(".", _nucl_word_dt),
   NULL,
 };
 
