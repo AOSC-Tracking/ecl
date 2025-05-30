@@ -309,74 +309,6 @@ cl_object nucl_stack_to_hexnum(void)
   return nucl_stack_push(self);
 }
 
-
-/* -- Dictionary ------------------------------------------------------------ */
-
-static void
-init_nucl_dictionary(void)
-{
-  const cl_env_ptr the_env = ecl_process_env();
-  cl_object dict = ecl_make_stack(0);
-  ECL_SETQ(the_env, nucl_dt, dict);
-}
-
-static void
-free_nucl_dictionary(void)
-{
-  const cl_env_ptr the_env = ecl_process_env();
-  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
-  ecl_free_stack(dict);
-  ECL_SETQ(the_env, nucl_dt, ECL_NIL);
-}
-
-
-static bool
-nucl_strcmp(cl_object x, cl_object y)
-{
-  /* only base strings */
-  return !memcmp(x->base_string.self, y->base_string.self, x->base_string.fillp);
-}
-
-static cl_object
-nucl_search_dictionary(cl_object name)
-{
-  /* We iterate from the last element to allow shadowing if we decide on it. */
-  const cl_env_ptr the_env = ecl_process_env();
-  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
-  loop_across_stack_fifo(symbol, dict) {
-    cl_object s_name = symbol->symbol.name;
-    if (nucl_strcmp(name, s_name))
-      return symbol;
-  } end_loop_across_stack();
-  return ECL_UNBOUND;
-}
-
-static cl_object
-nucl_extend_dictionary(cl_object name, cl_object value)
-{
-  cl_env_ptr the_env = ecl_core.first_env;
-  cl_object entry = nucl_search_dictionary(name);
-  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
-  if(entry != ECL_UNBOUND) {
-    /* Design decision: error, overwrite or shadow? Separate ops? A Flag? */
-    ECL_SETQ(the_env,entry,value);
-    return entry;
-  }
-  ecl_internal_error("sorry! allocate me.");
-  /* Allocate on a heap, because make_dict_entry would allocate on a stack. */
-  entry = nucl_alloc_symbol(name,value);
-  ecl_stack_push(dict, entry);
-  return entry;
-}
-
-static cl_object
-nucl_append_dictionary(cl_object entry)
-{
-  cl_env_ptr the_env = ecl_core.first_env;
-  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
-  ecl_stack_push(dict, entry);
-  return entry;
-}
 
 
 /* -- Lali-ho I/O starts here ----------------------------------------------- */
@@ -594,12 +526,6 @@ limited_reader(cl_object strm, cl_object delim)
 }
 
 static cl_object
-comment_reader(int narg, cl_object strm, cl_object c)
-{
-  ecl_internal_error("comment reader");
-}
-
-static cl_object
 lparen_reader(int narg, cl_object strm, cl_object c)
 {
   limited_reader(strm, ECL_CODE_CHAR(')'));
@@ -616,8 +542,8 @@ static cl_object
 symbol_reader(int narg, cl_object strm, cl_object c)
 {
   default_reader(2, strm, c);
-  cl_object string = nucl_stack_to_string();
-  return nucl_search_dictionary(string);
+  cl_object name = nucl_stack_to_string();
+  return nucl_alloc_symbol(name, OBJNULL);
 }
 
 static cl_object
@@ -650,8 +576,6 @@ hexnum_reader(int narg, cl_object strm, cl_object c)
   }
 }
 
-/* ecl_def_function(_default_reader, default_reader, static, const); */
-ecl_def_function(_comment_reader, comment_reader, static, const);
 ecl_def_function(_lparen_reader, lparen_reader, static, const);
 ecl_def_function(_rparen_reader, rparen_reader, static, const);
 ecl_def_function(_symbol_reader, symbol_reader, static, const);
@@ -709,7 +633,6 @@ init_nucl_reader(void)
   nucl_readtable_set(rtable, '"', cat_terminating, _string_reader);
   nucl_readtable_set(rtable, '(', cat_terminating, _lparen_reader);
   nucl_readtable_set(rtable, ')', cat_terminating, _rparen_reader);
-  nucl_readtable_set(rtable, ';', cat_terminating, _comment_reader);
 }
 
 static cl_object
@@ -761,20 +684,102 @@ nucl_accept(cl_object strm, cl_object delim)
 }
 
 
-/* -- Default words --------------------------------------------------------- */
+/* -- Dictionary ------------------------------------------------------------ */
+
+static void
+init_nucl_dictionary(void)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ecl_make_stack(0);
+  ECL_SETQ(the_env, nucl_dt, dict);
+}
+
+static void
+free_nucl_dictionary(void)
+{
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  ecl_free_stack(dict);
+  ECL_SETQ(the_env, nucl_dt, ECL_NIL);
+}
+
+
+static bool
+nucl_strcmp(cl_object x, cl_object y)
+{
+  /* only base strings */
+  cl_index
+    fp1 = x->base_string.fillp,
+    fp2 = y->base_string.fillp;
+  if(fp1==fp2)
+    return memcmp(x->base_string.self, y->base_string.self, fp1);
+  else
+    return 1;
+}
+
+static cl_object
+nucl_search_dictionary(cl_object name)
+{
+  /* We iterate from the last element to allow shadowing if we decide on it. */
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  loop_across_stack_fifo(symbol, dict) {
+    cl_object s_name = symbol->symbol.name;
+    if (nucl_strcmp(name, s_name) == 0)
+      return symbol;
+  } end_loop_across_stack();
+  return ECL_UNBOUND;
+}
+
+static cl_object
+nucl_extend_dictionary(cl_object name, cl_object value)
+{
+  cl_env_ptr the_env = ecl_core.first_env;
+  cl_object entry = nucl_search_dictionary(name);
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  if(entry != ECL_UNBOUND) {
+    /* Design decision: error, overwrite or shadow? Separate ops? A Flag? */
+    ECL_SETQ(the_env,entry,value);
+    return entry;
+  }
+  ecl_internal_error("sorry! allocate me.");
+  /* Allocate on a heap, because make_dict_entry would allocate on a stack. */
+  entry = nucl_alloc_symbol(name,value);
+  ecl_stack_push(dict, entry);
+  return entry;
+}
+
+static cl_object
+nucl_append_dictionary(cl_object entry)
+{
+  cl_env_ptr the_env = ecl_core.first_env;
+  cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
+  ecl_stack_push(dict, entry);
+  return entry;
+}
+
+static cl_object
+word_reader(int narg, cl_object strm, cl_object c)
+{
+  default_reader(2, strm, c);
+  cl_object string = nucl_stack_to_string();
+  return nucl_search_dictionary(string);
+}
+
 cl_object nucl_call_word(int narg, cl_object op) {
   cl_object strm = nucl_stdout();
-  (op == ECL_UNBOUND)
-    ? nucl_write_cstr(strm, ">>> nucl_call_word: undefined.\n")
-    : _ecl_funcall2(op->symbol.value, op);
+  cl_object word = nucl_search_dictionary(op->symbol.name);
+  (word == ECL_UNBOUND)
+    ? nucl_write_cstr(strm, ">>> error: undefined word")
+    : _ecl_funcall2(word->symbol.value, word);
   return op;
 }
 
-cl_object nucl_word_df(int narg, cl_object op) {
-  cl_index size = nucl_stack_size();
-  cl_object strm = nucl_stdout();
-  nucl_write_cstr(strm, ">>> nucl_call_word: define word.\n");
-  return ecl_make_fixnum(size);
+cl_object nucl_word_def(int narg, cl_object op) {
+  cl_object ostrm = nucl_stdout();
+  /* cl_object istrm = nucl_stdin(); */
+  nucl_write_cstr(ostrm, ">>> nucl_call_word: define word.\n");
+  return ECL_NIL;
 }
 
 cl_object nucl_word_ps(int narg, cl_object op) {
@@ -792,7 +797,7 @@ cl_object nucl_word_ps(int narg, cl_object op) {
   return size;
 }
 
-cl_object nucl_word_dt(int narg, cl_object op) {
+cl_object nucl_word_dp(int narg, cl_object op) {
   cl_object strm = nucl_stdout();
   cl_index ssize = nucl_stack_size();
   if(ssize == 0) {
@@ -806,9 +811,10 @@ cl_object nucl_word_dt(int narg, cl_object op) {
   }
 }
 
-ecl_def_function(_nucl_word_df, nucl_word_df, static, const);
+ecl_def_function(_nucl_word_def, nucl_word_def, static, const);
+
 ecl_def_function(_nucl_word_ps, nucl_word_ps, static, const);
-ecl_def_function(_nucl_word_dt, nucl_word_dt, static, const);
+ecl_def_function(_nucl_word_dp, nucl_word_dp, static, const);
 
 /* Our dictionary is based on symbols. Each symbol in a dictionary has a name
    and a value. We may need to rethink it at some point.  */
@@ -817,9 +823,9 @@ ecl_def_function(_nucl_word_dt, nucl_word_dt, static, const);
   ecl_cast_ptr(cl_object, &ecl_constexpr_symbol(ecl_stp_special, name, value))
 
 static cl_object nucl_dictionary_default_entries[] = {
-  make_dict_entry(":", _nucl_word_df),
-  make_dict_entry("?", _nucl_word_ps),
-  make_dict_entry(".", _nucl_word_dt),
+  make_dict_entry(":", _nucl_word_def),
+  make_dict_entry(".S", _nucl_word_ps),
+  make_dict_entry(".", _nucl_word_dp),
   NULL,
 };
 
