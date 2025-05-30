@@ -757,6 +757,41 @@ nucl_append_dictionary(cl_object symbol, cl_object value)
   return symbol;
 }
 
+cl_object nucl_word_def(int narg, cl_object op) {
+  cl_env_ptr the_env = ecl_core.first_env;
+  cl_object cmpp = ECL_SYM_VAL(the_env, nucl_cmpp);
+  cl_object strm = nucl_stdout();
+  if(Null(cmpp)) {
+    ECL_SETQ(the_env, nucl_cmpp, ECL_T);
+    return ECL_NIL;
+  }
+  if (!nucl_cstrcmp(op->symbol.name, ";", 1)) {
+    ECL_SETQ(the_env, nucl_cmpp, ECL_NIL);
+    if (cmpp == ECL_T)
+      nucl_write_cstr(strm, "$$$ error: empty definition");
+    else {
+      nucl_append_dictionary(cmpp, nucl_stack_to_list());
+      nucl_stack_pop();
+    }
+  } else if (!nucl_cstrcmp(op->symbol.name, ":", 1)) {
+    nucl_write_cstr(strm, "$$$ error: nested compilation");
+  } else if (cmpp == ECL_T) {
+    ECL_SETQ(the_env, nucl_cmpp, op);
+  } else {
+    cl_object word = nucl_search_dictionary(op->symbol.name);
+    (word == ECL_UNBOUND)
+      ? nucl_write_cstr(strm, "$$$ error: undefined word")
+      : nucl_stack_push(word);
+  }
+  return ECL_NIL;
+}
+
+cl_object nucl_word_fed(int narg, cl_object op) {
+  cl_object strm = nucl_stdout();
+  nucl_write_cstr(strm, "$$$ error: not compiling");
+  return ECL_NIL;
+}
+
 cl_object nucl_eval_word(int narg, cl_object word) {
   cl_object value = word->symbol.value;
   cl_object strm = nucl_stdout();
@@ -774,39 +809,6 @@ cl_object nucl_eval_word(int narg, cl_object word) {
   default:
     _ecl_funcall2(value, word);
   }
-  return ECL_NIL;
-}
-
-cl_object nucl_word_def(int narg, cl_object op) {
-  cl_env_ptr the_env = ecl_core.first_env;
-  cl_object cmpp = ECL_SYM_VAL(the_env, nucl_cmpp);
-  cl_object strm = nucl_stdout();
-  if(Null(cmpp)) {
-    ECL_SETQ(the_env, nucl_cmpp, ECL_T);
-    return ECL_NIL;
-  }
-  if (!nucl_cstrcmp(op->symbol.name, ";", 1)) {
-    ECL_SETQ(the_env, nucl_cmpp, ECL_NIL);
-    (cmpp == ECL_T)
-      ? nucl_write_cstr(strm, "$$$ error: empty definition")
-      : nucl_append_dictionary(cmpp, nucl_stack_to_list());
-    nucl_stack_pop();
-  } else if (!nucl_cstrcmp(op->symbol.name, ":", 1)) {
-    nucl_write_cstr(strm, "$$$ error: nested compilation");
-  } else if (cmpp == ECL_T) {
-    ECL_SETQ(the_env, nucl_cmpp, op);
-  } else {
-    cl_object word = nucl_search_dictionary(op->symbol.name);
-    (word == ECL_UNBOUND)
-      ? nucl_write_cstr(strm, "$$$ error: undefined word")
-      : nucl_stack_push(word);
-  }
-  return ECL_NIL;
-}
-
-cl_object nucl_word_fed(int narg, cl_object op) {
-  cl_object strm = nucl_stdout();
-  nucl_write_cstr(strm, "$$$ error: not compiling");
   return ECL_NIL;
 }
 
@@ -830,10 +832,10 @@ ecl_def_function(_nucl_word_def, nucl_word_def, static, const);
 ecl_def_function(_nucl_word_fed, nucl_word_fed, static, const);
 
 cl_object nucl_word_ps(int narg, cl_object op) {
-  cl_index ssize = nucl_stack_size();
-  cl_object size = ecl_make_fixnum(ssize);
   cl_object strm = nucl_stdout();
   cl_object frame = nucl_stack_frame();
+  cl_index ssize = nucl_stack_size();
+  cl_object size = ecl_make_fixnum(ssize);
   nucl_write_cstr(strm, "[");
   nucl_write_object(strm, size);
   nucl_write_cstr(strm, "] ");
@@ -858,6 +860,10 @@ cl_object nucl_word_pd(int narg, cl_object op) {
 cl_object nucl_word_dp(int narg, cl_object op) {
   cl_object strm = nucl_stdout();
   cl_index ssize = nucl_stack_size();
+  cl_object size = ecl_make_fixnum(ssize);
+  nucl_write_cstr(strm, "[");
+  nucl_write_object(strm, size);
+  nucl_write_cstr(strm, "] ");
   if(ssize == 0) {
     nucl_write_cstr(strm, "error: stack underflow");
     return ECL_NIL;
@@ -882,9 +888,10 @@ ecl_def_function(_nucl_word_dp, nucl_word_dp, static, const);
 static cl_object nucl_dictionary_default_entries[] = {
   make_dict_entry(":", _nucl_word_def),
   make_dict_entry(";", _nucl_word_fed),
+
+  make_dict_entry(".", _nucl_word_dp),
   make_dict_entry(".S", _nucl_word_ps),
   make_dict_entry(".D", _nucl_word_pd),
-  make_dict_entry(".", _nucl_word_dp),
   NULL,
 };
 
