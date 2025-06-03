@@ -164,6 +164,21 @@ nucl_alloc_readtable(void) {
   return rtable;
 }
 
+cl_object
+nucl_alloc_bytecodes(void) {
+  cl_object self = ecl_alloc_object(t_bytecodes);
+  self->bytecodes.t = t_bytecodes;
+  self->bytecodes.name = ECL_NIL;
+  self->bytecodes.definition = ECL_NIL;
+  self->bytecodes.code_size = 0;
+  self->bytecodes.code = NULL;
+  self->bytecodes.data = ECL_NIL;
+  self->bytecodes.flex = ECL_NIL;
+  self->bytecodes.nlcl = ecl_make_fixnum(0);
+  /* self->bytecodes.entry = _nucl_word_dispatch; */
+  return self;
+}
+
 /* -- Special variables ----------------------------------------------------- */
 #define DEFINE_SPECIAL(var,name,value)                                  \
   static cl_object var =                                                \
@@ -439,6 +454,10 @@ cl_object
 nucl_write_object(cl_object self)
 {
   cl_object strm = nucl_stdout();
+  if(self == OBJNULL) {
+    nucl_write_cstr("%OBJNULL");
+    return self;
+  }
   cl_type t = ecl_t_of(self);
   cl_object reg = ECL_NIL;
   int aux = 0;
@@ -744,6 +763,18 @@ nucl_accept(cl_object delim)
 DEFINE_SPECIAL(nucl_dt, "*DT*", ECL_NIL);  /* dictionary */
 DEFINE_SPECIAL(nucl_cmpp, "*CMPP*", ECL_NIL); /* compilep */
 
+cl_object
+get_definition_p(void) {
+  const cl_env_ptr the_env = ecl_process_env();
+  return ECL_SYM_VAL(the_env, nucl_cmpp);
+}
+
+cl_object
+set_definition_p(cl_object value) {
+  const cl_env_ptr the_env = ecl_process_env();
+  return ECL_SETQ(the_env, nucl_cmpp, value);
+}
+
 static void
 init_nucl_dictionary(void)
 {
@@ -801,6 +832,13 @@ nucl_search_dictionary(cl_object name)
 }
 
 static cl_object
+nucl_maybe_dictionary(cl_object self)
+{
+  cl_object sym = nucl_search_dictionary(self->symbol.name);
+  return sym==ECL_UNBOUND ? self : sym;
+}
+
+static cl_object
 nucl_append_dictionary(cl_object symbol, cl_object value)
 {
   cl_env_ptr the_env = ecl_core.first_env;
@@ -810,81 +848,9 @@ nucl_append_dictionary(cl_object symbol, cl_object value)
   return symbol;
 }
 
-static cl_object
-nucl_compile_definition(void)
-{
-  return nucl_stack_to_list();
-}
+/* -- Default words --------------------------------------------------------- */
 
-cl_object nucl_word_def(int narg, cl_object op) {
-  cl_env_ptr the_env = ecl_core.first_env;
-  cl_object cmpp = ECL_SYM_VAL(the_env, nucl_cmpp);
-  if(Null(cmpp)) {
-    ECL_SETQ(the_env, nucl_cmpp, ECL_T);
-    open_nucl_frame();
-    return ECL_NIL;
-  }
-  if (!nucl_cstrcmp(op->symbol.name, ";", 1)) {
-    ECL_SETQ(the_env, nucl_cmpp, ECL_NIL);
-    (cmpp == ECL_T)
-      ? nucl_write_cstr("$$$ error: empty definition")
-      : nucl_append_dictionary(cmpp, nucl_compile_definition());
-    close_nucl_frame();
-  } else if (!nucl_cstrcmp(op->symbol.name, ":", 1)) {
-    nucl_write_cstr("$$$ error: nested compilation");
-  } else if (cmpp == ECL_T) {
-    ECL_SETQ(the_env, nucl_cmpp, op);
-  } else {
-    cl_object word = nucl_search_dictionary(op->symbol.name);
-    (word == ECL_UNBOUND)
-      ? nucl_write_cstr("$$$ error: undefined word")
-      : nucl_stack_push(word);
-  }
-  return ECL_NIL;
-}
-
-cl_object nucl_word_fed(int narg, cl_object op) {
-  nucl_write_cstr("$$$ error: not compiling");
-  return ECL_NIL;
-}
-
-cl_object nucl_eval_word(int narg, cl_object word) {
-  cl_object value = word->symbol.value;
-  switch(ecl_t_of(value)) {
-  case t_list:
-    loop_for_on_unsafe(value) {
-      cl_object word = ECL_CONS_CAR(value);
-      if(ecl_t_of(word) == t_symbol) {
-        nucl_eval_word(1, word);
-      } else {
-        nucl_stack_push(word);
-      }
-    } end_loop_for_on_unsafe (command);
-    break;
-  default:
-    _ecl_funcall2(value, word);
-  }
-  return ECL_NIL;
-}
-
-cl_object nucl_call_word(int narg, cl_object op) {
-  cl_env_ptr the_env = ecl_core.first_env;
-  cl_object cmpp = ECL_SYM_VAL(the_env, nucl_cmpp);
-  if(Null(cmpp)) {
-    cl_object word = nucl_search_dictionary(op->symbol.name);
-    (word == ECL_UNBOUND)
-      ? nucl_write_cstr(">>> error: undefined word")
-      : nucl_eval_word(1, word);
-  } else {
-    nucl_word_def(1, op);
-  }
-  return op;
-}
-
-ecl_def_function(_nucl_word_def, nucl_word_def, static, const);
-ecl_def_function(_nucl_word_fed, nucl_word_fed, static, const);
-
-cl_object nucl_word_ps(int narg, cl_object op) {
+cl_object nucl_word_print_frame(int narg) {
   cl_object frame = nucl_stack_frame();
   cl_index ssize = nucl_stack_size();
   cl_object size = ecl_make_fixnum(ssize);
@@ -898,7 +864,24 @@ cl_object nucl_word_ps(int narg, cl_object op) {
   return size;
 }
 
-cl_object nucl_word_pd(int narg, cl_object op) {
+cl_object nucl_word_print_stack(int narg) {
+  const cl_env_ptr the_env = ecl_process_env();
+  cl_index ssize = nucl_stack_size();
+  cl_object size = ecl_make_fixnum(ECL_STACK_INDEX(the_env));
+  cl_object *ptr;
+  nucl_write_cstr("[");
+  nucl_write_object(size);
+  nucl_write_cstr("] ");
+  for(ptr = the_env->run_stack.org;
+      ptr < the_env->run_stack.top;
+      ptr++) {
+    nucl_write_object(*ptr);
+    nucl_write_cstr(" ");
+  }
+  return size;
+}
+
+cl_object nucl_word_print_dictionary(int narg) {
   cl_env_ptr the_env = ecl_core.first_env;
   cl_object dict = ECL_SYM_VAL(the_env, nucl_dt);
   loop_across_stack_fifo(elt, dict) {
@@ -908,12 +891,9 @@ cl_object nucl_word_pd(int narg, cl_object op) {
   return ECL_NIL;
 }
 
-cl_object nucl_word_dp(int narg, cl_object op) {
+/* FIXME manipulate directly the stack. */
+cl_object nucl_word_pop_print(int narg) {
   cl_index ssize = nucl_stack_size();
-  /* cl_object size = ecl_make_fixnum(ssize); */
-  /* nucl_write_cstr("["); */
-  /* nucl_write_object(size); */
-  /* nucl_write_cstr("] "); */
   if(ssize == 0) {
     nucl_write_cstr("error: stack underflow");
     return ECL_NIL;
@@ -925,9 +905,18 @@ cl_object nucl_word_dp(int narg, cl_object op) {
   }
 }
 
-ecl_def_function(_nucl_word_ps, nucl_word_ps, static, const);
-ecl_def_function(_nucl_word_pd, nucl_word_pd, static, const);
-ecl_def_function(_nucl_word_dp, nucl_word_dp, static, const);
+cl_object nucl_word_test(int narg) {
+  cl_env_ptr the_env = ecl_core.first_env;
+  cl_object elt = ecl_make_fixnum(ECL_STACK_INDEX(the_env));
+  nucl_write_object(elt);
+  nucl_write_cstr(" ");
+  return elt;
+}
+
+ecl_def_function(_nucl_word_ps, nucl_word_print_stack, static, const);
+ecl_def_function(_nucl_word_pd, nucl_word_print_dictionary, static, const);
+ecl_def_function(_nucl_word_dp, nucl_word_pop_print, static, const);
+ecl_def_function(_nucl_word_tt, nucl_word_test, static, const);
 
 /* Our dictionary is based on symbols. Each symbol in a dictionary has a name
    and a value. We may need to rethink it at some point.  */
@@ -935,15 +924,114 @@ ecl_def_function(_nucl_word_dp, nucl_word_dp, static, const);
 #define make_dict_entry(name,value) \
   ecl_cast_ptr(cl_object, &ecl_constexpr_symbol(ecl_stp_special, name, value))
 
-static cl_object nucl_dictionary_default_entries[] = {
-  make_dict_entry(":", _nucl_word_def),
-  make_dict_entry(";", _nucl_word_fed),
+static const cl_object _nucl_sym_def = make_dict_entry(":", ECL_UNBOUND);
+static const cl_object _nucl_sym_fed = make_dict_entry(";", ECL_UNBOUND);
 
+static cl_object nucl_dictionary_default_entries[] = {
+  _nucl_sym_def,
+  _nucl_sym_fed,
+  make_dict_entry(",", _nucl_word_tt),
   make_dict_entry(".", _nucl_word_dp),
   make_dict_entry(".S", _nucl_word_ps),
   make_dict_entry(".D", _nucl_word_pd),
   NULL,
 };
+
+/* The "word" dispatcher (unlike a standard "bytecodes" dispatcher) does not
+   open and close a new frame on invocation. We just s'lie.*/
+cl_object
+_nucl_word_dispatch(cl_narg narg, ...)
+{
+  cl_object frame = nucl_stack_frame();
+  return ecl_interpret(frame, ECL_NIL, frame->frame.env->function);
+}
+
+/* -- Compilation ----------------------------------------------------------- */
+
+static cl_object
+nucl_compile_definition(void)
+{
+  /* The compilation (for now) is really trivial. When we encounter:
+
+     - opcode -- insert this opcode directly
+     - symbol -- CALLW (takes value from data and calls it)
+     - object -- PUSHQ (takes value from data and push on stack)
+
+     Opcodes are also represented here by symbols, but have a flag set that
+     denotes that they may be threaded directly. Symbols denote functions that
+     accept one argument, the symbol itself. Finally we put OP_EXIT. The
+     compiled definition is then fed to ecl_interpret. */
+  cl_object frame = nucl_stack_frame();
+  cl_object word = nucl_alloc_bytecodes(), value;
+  cl_index size = nucl_frame_size(frame), idx = 0, dat = 0;
+  cl_object data = ecl_make_stack(0);
+  cl_opcode *code = ecl_alloc((size+1) * sizeof(cl_opcode));
+  loop_across_frame_fifo(elt, frame) {
+    switch(ecl_t_of(elt)) {
+    case t_symbol:
+      value = elt->symbol.value;
+      if (ECL_FIXNUMP(value)) {
+        code[idx++] = ecl_fixnum(value);
+      } else if (value != OBJNULL) {
+        code[idx++] = OP_CALLW;
+        code[idx++] = dat++;
+        ecl_stack_push(data, value);
+      } else {
+        nucl_write_cstr("$$$ error: invocation references an undefined word ");
+        nucl_write_object(elt);
+      }
+      break;
+    default:
+      code[idx++] = OP_PUSHQ;
+      code[idx++] = dat++;
+      ecl_stack_push(data, elt);
+    }
+  } end_loop_across_frame();
+  code[idx++] = OP_EXIT;
+  nucl_stack_clear();
+  word->bytecodes.code_size = size;
+  word->bytecodes.code = ecl_cast_ptr(char*,code);
+  word->bytecodes.data = data;
+  word->bytecodes.entry = _nucl_word_dispatch;
+  return word;
+}
+
+/* A word definition is a state machine:
+ * 1. : starts the definition
+ * 2. the first token  -> word name (symbol)
+ * 3. remaining tokens -> word body
+ * 4. ; ends the definition
+ * Nested definitions are not allowed.
+ */
+cl_object nucl_compile_word(cl_object op) {
+  cl_object definition_p = get_definition_p();
+  if (Null(definition_p)) {
+    set_definition_p(ECL_T);
+    open_nucl_frame();
+  } else if (definition_p == ECL_T) {
+    (ecl_t_of(op) != t_symbol
+      || !nucl_cstrcmp(op->symbol.name, ":", 1)
+      || !nucl_cstrcmp(op->symbol.name, ";", 1))
+      ? nucl_write_cstr("$$$ error: the word name must be a symbol\n")
+      : set_definition_p(op);
+  } else if (ecl_t_of(op) != t_symbol) {
+    nucl_stack_push(op);
+  } else if (!nucl_cstrcmp(op->symbol.name, ";", 1)) {
+    cl_object definition = nucl_compile_definition();
+    nucl_append_dictionary(definition_p, definition);
+    close_nucl_frame();
+    set_definition_p(ECL_NIL);
+    return ECL_NIL;
+  } else if (!nucl_cstrcmp(op->symbol.name, ":", 1)) {
+    nucl_write_cstr("$$$ error: nested definitions are not allowed\n");
+  } else {
+    cl_object word = nucl_search_dictionary(op->symbol.name);
+    (word == ECL_UNBOUND)
+      ? nucl_write_cstr("$$$ error: definition references an undefined word\n")
+      : nucl_stack_push(word);
+  }
+  return ECL_NIL;
+}
 
 void init_nucl_dictionary_entries()
 {
@@ -955,24 +1043,37 @@ void init_nucl_dictionary_entries()
   }
 }
 
-cl_object nucl_read_command ()
+cl_object nucl_process_token (cl_object token)
 {
-  cl_object result = limited_reader(ECL_CODE_CHAR('\n'));
-  nucl_stack_to_list();
-  return result;
+  if (ecl_t_of(token) != t_symbol) return token;
+  return nucl_maybe_dictionary(token);
 }
 
-cl_object nucl_execute_command (cl_object command)
+cl_object nucl_process_command ()
 {
+  cl_object result = limited_reader(ECL_CODE_CHAR('\n'));
+  cl_object command;
+  /* Processing of the command is straightforward. First we clean up the stack
+     frame by moving it to a list, and then we process individual entries until.
+     Complete definitions are not pushed back onto the stack, only words. */
+  nucl_stack_to_list();
+  command = nucl_stack_pop();
+  /* First compile all definitions and push back other words onto the stack. */
   loop_for_on_unsafe(command) {
-    cl_object word = ECL_CONS_CAR(command);
-    if(ecl_t_of(word) == t_symbol) {
-      nucl_call_word(0, word);
-    } else {
-      nucl_stack_push(word);
-    }
+    cl_object elt = nucl_process_token(ECL_CONS_CAR(command));
+    if(elt == _nucl_sym_def || elt == _nucl_sym_fed || !Null(get_definition_p()))
+      nucl_compile_word(elt);
+    else
+      nucl_stack_push(elt);
   } end_loop_for_on_unsafe (command);
-  return ECL_NIL;
+  /* Now if we are in not in a middle of the definition compile anonymous word
+     from the current stack and call it. Otherwise leave the stack be. */
+  if(Null(get_definition_p())) {
+    cl_object word = nucl_compile_definition();
+    cl_object frame = nucl_stack_frame();
+    ecl_interpret(frame, ECL_NIL, word);
+  }
+  return result;
 }
 
 void nucl_repl (void)
@@ -987,14 +1088,12 @@ void nucl_repl (void)
 
   cl_object frame = open_nucl_frame(); /* top level frame */
   do {
-    if(Null(ECL_SYM_VAL(the_env, nucl_cmpp)))
+    if(Null(get_definition_p()))
       nucl_write_cstr("nucl> ");
     else
       nucl_write_cstr("... ");
-    result = nucl_read_command();
-    command = nucl_stack_pop();
-    nucl_execute_command(command);
-    if(Null(ECL_SYM_VAL(the_env, nucl_cmpp)))
+    result = nucl_process_command();
+    if(Null(get_definition_p()))
       nucl_write_cstr("... ok\n");
   } while(result != ECL_EOF);
   close_nucl_frame();

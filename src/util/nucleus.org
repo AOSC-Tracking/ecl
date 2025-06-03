@@ -124,7 +124,43 @@ Process manager may be treated as a special module, thus:
       (init-env module)))
 #+end_src
 
-* UCL
+* Early Languages
+
+** F42
+
+f42 is a forth dialect that compiles directly to the bytecodes vm. It is
+available very early before a full environment is estabilished. It consists of:
+
+- readtable that reads symbols (case sensitive), strings, fixnums and lists
+- character stream using C stream interface (we bind stdin/stdout)
+- dictionary with a set of core words and raw bytevm opcodes
+- command reader that defines and executes lines of words (commands)
+- one pass compiler that takes a line of words and produces bytecodes
+
+Lazy as I am I've added an additional opcode to the bytevm besides OP_QUOTE.
+That word is OP_CALLW and it is responsible for calling an immediate word.
+Thanks to that bytecodes size will always match the length of the command.
+
+The repl works in two modes: execution mode and compilation mode. Conventionally
+the compilation mode is entered by typing the word ~:~ and it is left when after
+we type ~;~, for examlpe ~: new-word 42 13 + ;~.
+
+It is important to note that there are no guard rails. If the line contains an
+opcode leading segfaults (i.e popping from an empty stack), then it is on you.
+
+| :        | start definition   |           |
+| ;        | end definition     |           |
+| .        | pop from the stack | safe      |
+| .S       | print the stack    |           |
+| .D       | print a dictionary |           |
+| [opcode] | insert an opcode   | i.e ~NOP~ |
+| [word]   | invoke a word      | i.e ~foo~ |
+
+This poor dictionary will be extended when deemed necessary. Note that special
+operators are catered to by a virtue of embedding opcodes. A dictionary entries
+are symbols and a definition is stored as a symbol value.
+
+** UCL
 
 Operator ~defm~ is for defining macros and ~defc~ for defining typed functions
 that can be transpiled to C99. ~defl~ as defined below could be used as an
