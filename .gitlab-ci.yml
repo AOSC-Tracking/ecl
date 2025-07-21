@@ -5,9 +5,10 @@ build:
   # before_script: 
   #   - apt update && apt -y install make autoconf 
   artifacts:
-    untracked: true
+    paths:
+    - target-dir
   script: 
-    - ./configure
+    - ./configure --prefix=${CI_PROJECT_DIR}/target-dir/
     - make
     - make install
   
@@ -17,6 +18,7 @@ test-self:
   dependencies:
     - build
   script:
+    - ./configure --prefix=${CI_PROJECT_DIR}/target-dir/
     - make check
 
 # run ansi-tests using the binary built before
@@ -25,4 +27,5 @@ test-ansi:
   dependencies:
     - build
   script:
+    - ./configure --prefix=${CI_PROJECT_DIR}/target-dir/
     - make ansi-test
