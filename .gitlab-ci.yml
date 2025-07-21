@@ -4,15 +4,25 @@ build:
   # install the necessary build tools when needed
   # before_script: 
   #   - apt update && apt -y install make autoconf 
+  artifacts:
+    untracked: true
   script: 
     - ./configure
     - make
     - make install
   
-# run tests using the binary built before
-test:
+# run self-tests using the binary built before
+test-self:
   stage: test
+  dependencies:
+    - build
   script:
-    - ./configure
-    - cd ./build/tests/
-    - make
+    - make check
+
+# run ansi-tests using the binary built before
+test-ansi:
+  stage: test
+  dependencies:
+    - build
+  script:
+    - make ansi-test
